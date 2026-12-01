@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -223,6 +224,19 @@ func TestPrepare(t *testing.T) {
 
 	_, err = s.Prepare(context.Background(), img, 1024)
 	assert.ErrorContains(t, err, "smaller")
+}
+
+func TestDockerConfigPath(t *testing.T) {
+	env := func(vars map[string]string) func(string) string {
+		return func(k string) string { return vars[k] }
+	}
+	root := func() (*user.User, error) { return &user.User{HomeDir: "/root"}, nil }
+	noUser := func() (*user.User, error) { return nil, os.ErrNotExist }
+
+	assert.Equal(t, "/etc/fcs/docker/config.json", DockerConfigPath(env(map[string]string{"DOCKER_CONFIG": "/etc/fcs/docker", "HOME": "/home/x"}), root))
+	assert.Equal(t, "/home/x/.docker/config.json", DockerConfigPath(env(map[string]string{"HOME": "/home/x"}), root))
+	assert.Equal(t, "/root/.docker/config.json", DockerConfigPath(env(nil), root), "systemd services have no HOME")
+	assert.Empty(t, DockerConfigPath(env(nil), noUser))
 }
 
 func TestPrune(t *testing.T) {

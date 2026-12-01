@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -130,8 +131,10 @@ func NewRemote(source string) (oras.ReadOnlyTarget, string, error) {
 		return nil, "", err
 	}
 	client := &auth.Client{Client: retry.DefaultClient, Cache: auth.NewCache()}
-	if store, err := credentials.NewStoreFromDocker(credentials.StoreOptions{}); err == nil {
-		client.Credential = credentials.Credential(store)
+	if path := DockerConfigPath(os.Getenv, user.Current); path != "" {
+		if store, err := credentials.NewStore(path, credentials.StoreOptions{}); err == nil {
+			client.Credential = credentials.Credential(store)
+		}
 	}
 	repo.Client = client
 	host, _, err := net.SplitHostPort(ref.Registry)
@@ -140,6 +143,27 @@ func NewRemote(source string) (oras.ReadOnlyTarget, string, error) {
 	}
 	repo.PlainHTTP = host == "localhost" || host == "127.0.0.1"
 	return repo, ref.ReferenceOrDefault(), nil
+}
+
+// DockerConfigPath returns the Docker config file that holds registry
+// credentials: $DOCKER_CONFIG/config.json, else ~/.docker/config.json. systemd
+// doesn't set HOME for system services, so the home directory falls back to
+// the user database (/root for the service), where `sudo oras login` and
+// `sudo docker login` write. Empty if neither is known.
+func DockerConfigPath(getenv func(string) string, current func() (*user.User, error)) string {
+	if dir := getenv("DOCKER_CONFIG"); dir != "" {
+		return filepath.Join(dir, "config.json")
+	}
+	home := getenv("HOME")
+	if home == "" {
+		if u, err := current(); err == nil {
+			home = u.HomeDir
+		}
+	}
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".docker", "config.json")
 }
 
 // Pull resolves reference in src and stores the image, unless the store

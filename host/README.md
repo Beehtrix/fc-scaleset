@@ -29,7 +29,8 @@ set one up, with notes for a Hetzner dedicated server; any bare-metal server
 
 5. Optionally boot the image once: `sudo firecracker-scaleset smoke`.
 6. Put the GitHub App key in `/etc/firecracker-scaleset/app.pem` (mode 0600),
-   fill in `/etc/firecracker-scaleset/env`, and start the service:
+   fill in `/etc/firecracker-scaleset/env` (see [The env file](#the-env-file)),
+   and start the service:
 
    ```sh
    sudo systemctl enable --now firecracker-scaleset
@@ -41,6 +42,99 @@ Nothing needs to be reachable from the internet. If you use the
 which is stateless, allow SSH from your own addresses and keep a rule that
 lets replies to outgoing connections in: the server, and the microVMs behind
 its NAT, only make outgoing connections.
+
+## The env file
+
+`/etc/firecracker-scaleset/env` holds the service's settings. `setup.sh`
+copies it from [firecracker-scaleset.env.example](firecracker-scaleset.env.example)
+the first time it runs, and leaves your edits alone after that. That example
+explains every setting; this section is the short version.
+
+It has up to three variables:
+
+| Variable | Holds |
+|---|---|
+| `FCS_ARGS` | The command line flags, as in [Flags](../README.md#flags). The service runs `firecracker-scaleset $FCS_ARGS`. |
+| `GITHUB_TOKEN` | A personal access token, if you don't use a GitHub App. |
+| `DOCKER_CONFIG` | Optional: a directory whose `config.json` has registry credentials for a private `--image`. Default: `/root/.docker`. |
+
+systemd reads it, not a shell, so:
+
+- Write one flag per line by ending each line with a backslash. Nothing may
+  follow the backslash, not even a space, and there may be no blank or
+  comment lines inside the value. Either silently ends it, and the flags
+  after it are dropped.
+- `#` starts a comment only at the start of a line. After a flag it becomes
+  part of the arguments, and the service fails with `unknown command "#"`.
+- Put a value with spaces in double quotes (`--boot-args "quiet loglevel=3"`).
+  Lists such as `--labels` and `--dns` are comma-separated, without spaces.
+
+Keep the file owned by root with mode 0600. After editing it, run
+`sudo systemctl restart firecracker-scaleset`. A misspelled flag or an invalid
+value stops the service before it registers anything, with the reason in
+`journalctl -u firecracker-scaleset` (`unknown flag: --max-runner`,
+`invalid configuration: vcpus must be 1 or an even number up to 32, not 3`).
+
+An organization scale set with a GitHub App, four runners of 4 vCPUs and
+16 GiB each:
+
+```sh
+FCS_ARGS=\
+  --url https://github.com/your-org \
+  --name firecracker \
+  --runner-group firecracker \
+  --app-client-id Iv23xxxxxxxxxxxxxxxx \
+  --app-installation-id 12345678 \
+  --app-private-key-file /etc/firecracker-scaleset/app.pem \
+  --max-runners 4 \
+  --vcpus 4 \
+  --memory-mib 16384 \
+  --disk-gib 75
+```
+
+The App needs the organization permission *Self-hosted runners: read and
+write* (for a repository scale set, the repository permission
+*Administration: read and write* instead) and must be installed on the
+organization. `--app-installation-id` is the number at the end of the
+installation's settings page URL.
+
+A repository scale set with a token, on the Ubuntu 26.04 image, with two
+labels:
+
+```sh
+FCS_ARGS=\
+  --url https://github.com/your-org/your-repo \
+  --name fc-ubuntu-26-04 \
+  --labels fc-ubuntu-26-04,firecracker \
+  --image ghcr.io/pipelineorbit/firecrackerscaleset/ubuntu-26.04:latest \
+  --max-runners 2
+
+GITHUB_TOKEN=github_pat_xxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+The token needs *Administration: read and write* on the repository
+(fine-grained), or the `repo` scope (classic). An organization scale set
+needs *Self-hosted runners: read and write* and *Administration: read* on the
+organization, or `admin:org`. An enterprise scale set
+(`--url https://github.com/enterprises/your-enterprise`) can only use a
+classic token with `manage_runners:enterprise`: GitHub Apps can't register
+enterprise runners.
+
+GitHub sets a scale set's labels when it creates it. To change `--labels` or
+`--name` later, stop the service, run `firecracker-scaleset delete` with the
+same `--url`, `--name`, `--runner-group` and credentials, then start it again.
+
+The images on GHCR are public, so pulling them needs no login. For a private
+registry, log in once as root, which writes `/root/.docker/config.json`:
+
+```sh
+echo "$REGISTRY_TOKEN" | sudo oras login ghcr.io -u your-user --password-stdin
+```
+
+Pin an image with its digest, for example
+`--image ghcr.io/pipelineorbit/firecrackerscaleset/ubuntu-24.04@sha256:...`,
+to decide yourself when servers move to a new build. With a tag, the service
+pulls whatever the tag points to when it starts.
 
 ## What setup.sh does
 
@@ -137,14 +231,38 @@ spare.
 
 ## More than one scale set per server
 
-Run one service per scale set, each with its own `--state-dir`,
-`--tap-prefix` (starting with `fcs` and not ending in a digit, such as
-`fcsb`) and `--subnet` (inside
-`172.16.0.0/12`, such as `172.17.0.0/16`), for example as copies of the unit
-with other env files. The process takes a lock on its state directory and tap
-prefix, so two instances can't use the same ones. Share `--jail-uid-base`
-ranges carefully: two microVMs with the same UID weaken their isolation, so
-give the second instance, for example, `--jail-uid-base 20000`.
+Run one service per scale set. Each needs its own `--state-dir`,
+`--tap-prefix` (starting with `fcs`, so the network rules cover it, and not
+ending in a digit, such as `fcsb`), `--subnet` (inside `172.16.0.0/12`, such as
+`172.17.0.0/16`) and `--jail-uid-base` (two microVMs with the same UID weaken
+their isolation). The process locks its state directory and tap prefix, so
+two instances can't share them by mistake.
+
+For example, a second scale set on the Ubuntu 26.04 image, as a copy of the
+unit with its own env file:
+
+```sh
+sudo sed 's|/etc/firecracker-scaleset/env|/etc/firecracker-scaleset/ubuntu-26.04.env|' \
+  /etc/systemd/system/firecracker-scaleset.service |
+  sudo tee /etc/systemd/system/firecracker-scaleset-ubuntu-26.04.service >/dev/null
+sudo install -m 0600 /etc/firecracker-scaleset/env /etc/firecracker-scaleset/ubuntu-26.04.env
+```
+
+Then, in `ubuntu-26.04.env`, give it another `--name` and `--image`, and add
+these lines inside `FCS_ARGS`, anywhere above its last line (which has no
+backslash):
+
+```sh
+  --state-dir /var/lib/firecracker-scaleset-ubuntu-26.04 \
+  --tap-prefix fcsb \
+  --subnet 172.17.0.0/16 \
+  --jail-uid-base 20000 \
+```
+
+and start it with
+`sudo systemctl daemon-reload && sudo systemctl enable --now firecracker-scaleset-ubuntu-26.04`.
+Keep the two `--max-runners` × `--memory-mib` within the server's memory
+together.
 
 ## Troubleshooting
 
