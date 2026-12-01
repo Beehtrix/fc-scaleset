@@ -1,0 +1,203 @@
+package firecracker
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/pipelineorbit/firecrackerscaleset/internal/network"
+)
+
+type recordedRequest struct {
+	Method, Path string
+	Body         map[string]any
+}
+
+// fakeAPI serves Firecracker's API on a Unix socket and records requests.
+type fakeAPI struct {
+	mu       sync.Mutex
+	requests []recordedRequest
+	fail     map[string]string
+}
+
+func startFakeAPI(t *testing.T, api *fakeAPI) string {
+	t.Helper()
+	// Unix socket paths are limited to about 100 bytes, so not t.TempDir().
+	dir, err := os.MkdirTemp("/tmp", "fc")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "api.sock")
+	ln, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(data, &body)
+		api.mu.Lock()
+		api.requests = append(api.requests, recordedRequest{Method: r.Method, Path: r.URL.Path, Body: body})
+		fault, failed := api.fail[r.URL.Path]
+		api.mu.Unlock()
+		if failed {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"fault_message":"` + fault + `"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { srv.Close() })
+	return socket
+}
+
+func testSpec(t *testing.T) Spec {
+	t.Helper()
+	slot, err := network.SlotFor(netip.MustParsePrefix("172.16.0.0/16"), "fcs", 3)
+	require.NoError(t, err)
+	return Spec{ID: "fc-1234abcd", Slot: slot, Metadata: map[string]any{"runner": map[string]string{"jitconfig": "secret"}}}
+}
+
+func TestConfigure(t *testing.T) {
+	api := &fakeAPI{}
+	socket := startFakeAPI(t, api)
+	l := NewLauncher(Config{
+		VCPUs:         2,
+		MemoryMiB:     4096,
+		DNS:           []netip.Addr{netip.MustParseAddr("1.1.1.1")},
+		ExtraBootArgs: " quiet ",
+	})
+
+	require.NoError(t, l.configure(context.Background(), NewClient(socket), testSpec(t)))
+
+	var calls []string
+	for _, r := range api.requests {
+		calls = append(calls, r.Method+" "+r.Path)
+	}
+	assert.Equal(t, []string{
+		"PUT /machine-config",
+		"PUT /boot-source",
+		"PUT /drives/rootfs",
+		"PUT /network-interfaces/eth0",
+		"PUT /entropy",
+		"PUT /mmds/config",
+		"PUT /mmds",
+		"PUT /actions",
+	}, calls)
+
+	body := func(path string) map[string]any {
+		for _, r := range api.requests {
+			if r.Path == path {
+				return r.Body
+			}
+		}
+		return nil
+	}
+	assert.Equal(t, map[string]any{"vcpu_count": 2.0, "mem_size_mib": 4096.0, "smt": false}, body("/machine-config"))
+	assert.Equal(t, map[string]any{
+		"kernel_image_path": "vmlinux",
+		"boot_args":         "console=ttyS0 reboot=k panic=1 pci=off ip=172.16.0.14::172.16.0.13:255.255.255.252:fc-1234abcd:eth0:off:1.1.1.1 quiet",
+	}, body("/boot-source"))
+	assert.Equal(t, map[string]any{"drive_id": "rootfs", "path_on_host": "rootfs.ext4", "is_root_device": true, "is_read_only": false}, body("/drives/rootfs"))
+	assert.Equal(t, map[string]any{"iface_id": "eth0", "host_dev_name": "fcs3", "guest_mac": "06:00:ac:10:00:0e"}, body("/network-interfaces/eth0"))
+	assert.Equal(t, map[string]any{"version": "V2", "network_interfaces": []any{"eth0"}}, body("/mmds/config"))
+	assert.Equal(t, map[string]any{"runner": map[string]any{"jitconfig": "secret"}}, body("/mmds"))
+	assert.Equal(t, map[string]any{"action_type": "InstanceStart"}, body("/actions"))
+}
+
+func TestConfigureStopsAtFirstError(t *testing.T) {
+	api := &fakeAPI{fail: map[string]string{"/drives/rootfs": "Unable to open the block device"}}
+	socket := startFakeAPI(t, api)
+	l := NewLauncher(Config{VCPUs: 2, MemoryMiB: 1024})
+
+	err := l.configure(context.Background(), NewClient(socket), testSpec(t))
+
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	assert.Equal(t, "Unable to open the block device", apiErr.Fault)
+	assert.Len(t, api.requests, 3)
+}
+
+func TestWaitForSocket(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "api.sock")
+
+	exited := make(chan struct{})
+	close(exited)
+	assert.ErrorContains(t, waitForSocket(context.Background(), path, exited, time.Second), "exited")
+
+	assert.ErrorContains(t, waitForSocket(context.Background(), path, nil, 50*time.Millisecond), "did not appear")
+
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_ = os.WriteFile(path, nil, 0o600)
+	}()
+	assert.NoError(t, waitForSocket(context.Background(), path, nil, 5*time.Second))
+}
+
+func TestFindJailedProcesses(t *testing.T) {
+	proc := t.TempDir()
+	write := func(pid, cmdline string) {
+		require.NoError(t, os.MkdirAll(filepath.Join(proc, pid), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(proc, pid, "cmdline"), []byte(cmdline), 0o644))
+	}
+	// As jailer v1.18 execs it.
+	write("100", "/firecracker\x00--id\x00fc-a\x00--start-time-us\x001\x00--start-time-cpu-us\x002\x00--api-sock\x00/api.sock\x00")
+	write("101", "/firecracker\x00--id=fc-b\x00")
+	write("102", "bash\x00--id\x00fc-a\x00")
+	write("103", "/firecracker\x00--id\x00fc-ab\x00")
+	write("104", "/firecracker\x00--api-sock\x00fc-a\x00--id\x00")
+	write("self", "/firecracker\x00--id\x00fc-a\x00")
+
+	assert.Equal(t, []int{100}, findJailedProcesses(proc, "firecracker", "fc-a"))
+	assert.Equal(t, []int{101}, findJailedProcesses(proc, "firecracker", "fc-b"))
+	assert.Empty(t, findJailedProcesses(proc, "firecracker", "fc-c"))
+}
+
+func TestPruneLogs(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "fc-old.log")
+	recent := filepath.Join(dir, "fc-new.log")
+	other := filepath.Join(dir, "notes.txt")
+	for _, f := range []string{old, recent, other} {
+		require.NoError(t, os.WriteFile(f, nil, 0o644))
+	}
+	past := time.Now().Add(-8 * 24 * time.Hour)
+	require.NoError(t, os.Chtimes(old, past, past))
+	require.NoError(t, os.Chtimes(other, past, past))
+
+	require.NoError(t, PruneLogs(dir, 7*24*time.Hour))
+
+	assert.NoFileExists(t, old)
+	assert.FileExists(t, recent)
+	assert.FileExists(t, other)
+	assert.NoError(t, PruneLogs(filepath.Join(dir, "missing"), time.Hour))
+}
+
+func TestCappedWriter(t *testing.T) {
+	var buf strings.Builder
+	w := &cappedWriter{w: &buf, remaining: 10}
+	for _, chunk := range []string{"12345", "67890ab", "cd"} {
+		n, err := w.Write([]byte(chunk))
+		require.NoError(t, err)
+		assert.Equal(t, len(chunk), n)
+	}
+	assert.Equal(t, "1234567890\n[firecracker-scaleset: console log limit reached; further output dropped]\n", buf.String())
+}
+
+func TestStartRejectsInvalidID(t *testing.T) {
+	_, err := NewLauncher(Config{}).Start(context.Background(), Spec{ID: "bad id/../x"})
+	assert.ErrorContains(t, err, "invalid microVM ID")
+	assert.False(t, strings.Contains(err.Error(), "jailer"))
+}
