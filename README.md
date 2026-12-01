@@ -97,7 +97,10 @@ jobs:
 ```
 
 Custom `--labels` replace the default name label. Include the name explicitly
-if you still want workflows to target it.
+if you still want workflows to target it. GitHub sets a scale set's labels
+when it's created and ignores later changes, so to change them, stop the
+service, run `delete` and start again; until then, a warning at startup lists
+both sets of labels.
 
 ## Run by hand
 
@@ -160,7 +163,7 @@ MicroVMs and the host:
 | `--state-dir` | `/var/lib/firecracker-scaleset` | Images, jails, console logs and runner records. |
 | `--firecracker`, `--jailer` | `/usr/local/bin/...` | The binaries `host/setup.sh` installs. |
 | `--subnet` | `172.16.0.0/16` | Each microVM gets a /30 of it. |
-| `--tap-prefix` | `fcs` | Tap devices are `<prefix><slot>`. |
+| `--tap-prefix` | `fcs` | Tap devices are `<prefix><slot>`. Must not end in a digit. |
 | `--jail-uid-base` | `10000` | Each Firecracker process runs as this UID plus its slot number. |
 | `--dns` | `1.1.1.1,8.8.8.8` | One or two DNS servers for the guests. |
 | `--boot-args` | Unset | Extra guest kernel arguments. |
@@ -186,8 +189,9 @@ Other commands:
 - Three runners in a row that fail to start or end before taking a job (no
   disk space, a broken image, no network in the guest) stop the application,
   rather than registering runners that never run anything. A runner that
-  starts a job resets the count. Under systemd, the service restarts after 15
-  seconds.
+  starts a job resets the count, even when the job was so short that its
+  microVM ended before GitHub reported the start. Under systemd, the service
+  restarts after 15 seconds.
 - MicroVMs whose job has completed keep their slot until they exit, normally
   within seconds. If one is still running after 30 seconds, it's stopped.
 - Surplus idle runners (after cancelled jobs, or when demand drops below
@@ -202,8 +206,9 @@ Other commands:
   recorded in `<state-dir>/runners` from GitHub.
 
 Each microVM's serial console and Firecracker's own messages are in
-`<state-dir>/logs/<runner name>.log`, kept for 7 days. When a microVM ends
-before running a job, the warning in the log says where its console log is.
+`<state-dir>/logs/<runner name>.log`, up to 32 MiB each, kept for 7 days.
+When a microVM ends before its job is reported as started, the warning in the
+log says where its console log is.
 
 ## Logging
 
@@ -219,6 +224,14 @@ them; protect them accordingly.
 - Jobs have passwordless sudo in their microVM, as on GitHub-hosted runners.
   The microVM, not the user, is the boundary: Firecracker, jailer's chroot and
   seccomp filters, and a separate UID per microVM.
+- A job can therefore read its own runner's credentials: the JIT config
+  stays in the runner processes' environment, and the live credentials in
+  `Runner.Listener`'s memory, both reachable by a job running as the same
+  user or as root. That's the same as on GitHub-hosted runners. The config
+  only identifies that one ephemeral runner, which is deleted after the job,
+  so it gives a job nothing it doesn't already have. Blocking the metadata
+  service and clearing it once the job starts keep the config out of easy
+  reach (job containers, a stray `curl`), not away from a determined job.
 - Guests reach the internet through NAT only. [host/network-up](host/network-up)
   blocks them from the host, each other, private and link-local ranges, and
   outbound mail (port 25).

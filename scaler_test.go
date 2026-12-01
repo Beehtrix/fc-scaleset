@@ -314,8 +314,8 @@ func TestMicroVMExitBeforeJobIsReplacedOnNextMessage(t *testing.T) {
 		defer st.scaler.scaleMu.Unlock()
 		return st.scaler.launchFailures == 1
 	}, time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return len(st.journalNames(t)) == 0 }, time.Second, 5*time.Millisecond)
 	assert.Equal(t, []int64{st.registry.id(first.name)}, st.registry.removedIDs())
-	assert.Empty(t, st.journalNames(t))
 	assert.Len(t, st.launcher.launched(), 1, "not relaunched in a tight loop")
 
 	require.NoError(t, st.scaler.Scale(ctx, nil))
@@ -340,6 +340,44 @@ func TestRunnersEndingBeforeTheirJobStopTheScaler(t *testing.T) {
 	}
 	require.ErrorContains(t, err, "3 runners in a row failed to start or ended before taking a job")
 	assert.Len(t, st.launcher.launched(), maxLaunchFailures)
+}
+
+func TestShortJobsAreNotLaunchFailures(t *testing.T) {
+	st := newScalerTest(t, 0, 5, 5)
+	ctx := context.Background()
+	require.NoError(t, st.scaler.Scale(ctx, statistics(1)))
+
+	for i := range maxLaunchFailures {
+		vm := st.launcher.launched()[i]
+		// The job finishes and the guest reboots before JobStarted arrives.
+		vm.exit()
+		require.Eventually(t, func() bool {
+			st.scaler.scaleMu.Lock()
+			defer st.scaler.scaleMu.Unlock()
+			_, ok := st.scaler.earlyExits[vm.name]
+			return ok
+		}, time.Second, 5*time.Millisecond)
+
+		late := statistics(1)
+		late.JobStartedMessages = []*scaleset.JobStarted{{RunnerName: vm.name}}
+		late.JobCompletedMessages = []*scaleset.JobCompleted{{RunnerName: vm.name, Result: "succeeded"}}
+		require.NoError(t, st.scaler.Scale(ctx, late))
+		assert.Equal(t, 0, st.scaler.launchFailures)
+	}
+	assert.Len(t, st.launcher.launched(), maxLaunchFailures+1)
+}
+
+func TestJournalFailureAbortsLaunch(t *testing.T) {
+	st := newScalerTest(t, 0, 5, 5)
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+	st.scaler.journal.dir = filepath.Join(blocker, "runners")
+
+	require.NoError(t, st.scaler.Scale(context.Background(), statistics(1)))
+
+	assert.Empty(t, st.launcher.launched(), "no microVM without a record")
+	assert.Equal(t, []int64{1}, st.registry.removedIDs(), "the registration is removed")
+	assert.Equal(t, 1, st.scaler.launchFailures)
 }
 
 func TestJobStartResetsFailures(t *testing.T) {
@@ -436,9 +474,9 @@ func TestShutdown(t *testing.T) {
 func TestRemoveRecordedRunners(t *testing.T) {
 	dir := t.TempDir()
 	journal := &runnerJournal{dir: dir, logger: slog.New(slog.DiscardHandler)}
-	journal.add("fc-gone", 1)
-	journal.add("fc-stale", 2)
-	journal.add("fc-error", 3)
+	require.NoError(t, journal.add("fc-gone", 1))
+	require.NoError(t, journal.add("fc-stale", 2))
+	require.NoError(t, journal.add("fc-error", 3))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "junk.json"), []byte("{"), 0o600))
 	registry := &fakeRegistry{removeErr: map[int64]error{
 		1: fmt.Errorf("wrapped: %w", scaleset.RunnerNotFoundError),

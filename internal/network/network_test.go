@@ -88,6 +88,8 @@ func TestValidateTapPrefix(t *testing.T) {
 	assert.Error(t, ValidateTapPrefix(""))
 	assert.Error(t, ValidateTapPrefix("toolongprefix"))
 	assert.Error(t, ValidateTapPrefix("fc s"))
+	assert.ErrorContains(t, ValidateTapPrefix("fcs1"), "digit")
+	assert.NoError(t, ValidateTapPrefix("fc1b"))
 }
 
 type fakeRunner struct {

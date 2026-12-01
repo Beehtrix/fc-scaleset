@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/actions/scaleset"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -101,6 +102,19 @@ func TestBuildLabels(t *testing.T) {
 	c.Labels = []string{" linux ", "fc"}
 	labels := c.BuildLabels()
 	assert.Equal(t, []string{"linux", "fc"}, []string{labels[0].Name, labels[1].Name})
+}
+
+func TestLabelsDiffer(t *testing.T) {
+	labels := func(names ...string) []scaleset.Label {
+		out := make([]scaleset.Label, len(names))
+		for i, n := range names {
+			out[i] = scaleset.Label{Name: n, Type: "system"}
+		}
+		return out
+	}
+	assert.False(t, labelsDiffer(labels("linux", "fc"), []scaleset.Label{{Name: "fc"}, {Name: "linux"}}), "same labels in another order")
+	assert.True(t, labelsDiffer(labels("linux", "fc"), []scaleset.Label{{Name: "fc"}}))
+	assert.True(t, labelsDiffer(labels("fc"), []scaleset.Label{{Name: "fc"}, {Name: "x64"}}))
 }
 
 func TestRootCommandFlags(t *testing.T) {

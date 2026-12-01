@@ -26,18 +26,25 @@ func (j *runnerJournal) path(name string) string {
 	return filepath.Join(j.dir, name+".json")
 }
 
-func (j *runnerJournal) add(name string, id int64) {
+func (j *runnerJournal) add(name string, id int64) error {
 	if j == nil {
-		return
+		return nil
 	}
-	data, _ := json.Marshal(journalEntry{Name: name, ID: id})
-	err := os.MkdirAll(j.dir, 0o700)
-	if err == nil {
-		err = os.WriteFile(j.path(name), data, 0o600)
-	}
+	data, err := json.Marshal(journalEntry{Name: name, ID: id})
 	if err != nil {
-		j.logger.Error("Failed to record runner", slog.String("name", name), slog.String("error", err.Error()))
+		return err
 	}
+	if err := os.MkdirAll(j.dir, 0o700); err != nil {
+		return err
+	}
+	// Written to a temporary file and renamed, so a crash leaves either a
+	// complete record or none.
+	tmp := j.path(name) + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, j.path(name))
 }
 
 func (j *runnerJournal) remove(name string) {

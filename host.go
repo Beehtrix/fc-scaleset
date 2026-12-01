@@ -34,7 +34,28 @@ const (
 type hostEnv struct {
 	launcher   *fcLauncher
 	runnersDir string
+	logDir     string
 	locks      []*os.File
+}
+
+func (h *hostEnv) pruneLogs(logger *slog.Logger) {
+	if err := firecracker.PruneLogs(h.logDir, consoleLogRetention); err != nil {
+		logger.Warn("Failed to remove old console logs", slog.String("error", err.Error()))
+	}
+}
+
+// pruneLogsEvery removes old console logs every interval until ctx ends.
+func (h *hostEnv) pruneLogsEvery(ctx context.Context, logger *slog.Logger, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			h.pruneLogs(logger)
+		}
+	}
 }
 
 func (h *hostEnv) close() {
@@ -43,9 +64,9 @@ func (h *hostEnv) close() {
 	}
 }
 
-// prepareHost checks the host, takes this instance's locks, fetches and
-// prepares the image and, when boot is set, removes what an earlier run left
-// behind and sets up slots for maxVMs microVMs.
+// prepareHost checks the host, takes this instance's locks, sets up slots for
+// maxVMs microVMs and, when boot is set, removes what an earlier run left
+// behind. Then it fetches and prepares the image.
 func prepareHost(ctx context.Context, logger *slog.Logger, c VMConfig, maxVMs int, boot bool) (*hostEnv, error) {
 	if err := checkHost(c, boot); err != nil {
 		return nil, err
@@ -78,6 +99,40 @@ func prepareHost(ctx context.Context, logger *slog.Logger, c VMConfig, maxVMs in
 		host.locks = append(host.locks, lock)
 	}
 
+	prefix, err := c.SubnetPrefix()
+	if err != nil {
+		return nil, err
+	}
+	dns, err := c.DNSAddrs()
+	if err != nil {
+		return nil, err
+	}
+	host.logDir = filepath.Join(c.StateDir, "logs")
+	launcher := firecracker.NewLauncher(firecracker.Config{
+		FirecrackerBin: c.FirecrackerBin,
+		JailerBin:      c.JailerBin,
+		ChrootBase:     filepath.Join(c.StateDir, "jail"),
+		LogDir:         host.logDir,
+		UIDBase:        c.UIDBase,
+		VCPUs:          c.VCPUs,
+		MemoryMiB:      c.MemoryMiB,
+		DNS:            dns,
+		ExtraBootArgs:  c.BootArgs,
+		Logger:         logger.WithGroup("firecracker"),
+	})
+	slots, err := network.NewAllocator(prefix, c.TapPrefix, maxVMs)
+	if err != nil {
+		return nil, err
+	}
+	if boot {
+		// Before fetching the image, so microVMs left by a crash are stopped
+		// even when the registry is down or the disk is full.
+		if err := launcher.CleanupStale(ctx, c.TapPrefix); err != nil {
+			return nil, fmt.Errorf("failed to clean up after an earlier run: %w", err)
+		}
+		host.pruneLogs(logger)
+	}
+
 	store := &image.Store{Dir: filepath.Join(c.StateDir, "images"), Run: network.ExecRunner, Logger: logger.WithGroup("image")}
 	img, err := store.Get(ctx, c.Image)
 	if err != nil {
@@ -96,40 +151,6 @@ func prepareHost(ctx context.Context, logger *slog.Logger, c VMConfig, maxVMs in
 	}
 	if err := store.Prune(img); err != nil {
 		logger.Warn("Failed to remove unused images", slog.String("error", err.Error()))
-	}
-
-	prefix, err := c.SubnetPrefix()
-	if err != nil {
-		return nil, err
-	}
-	dns, err := c.DNSAddrs()
-	if err != nil {
-		return nil, err
-	}
-	logDir := filepath.Join(c.StateDir, "logs")
-	launcher := firecracker.NewLauncher(firecracker.Config{
-		FirecrackerBin: c.FirecrackerBin,
-		JailerBin:      c.JailerBin,
-		ChrootBase:     filepath.Join(c.StateDir, "jail"),
-		LogDir:         logDir,
-		UIDBase:        c.UIDBase,
-		VCPUs:          c.VCPUs,
-		MemoryMiB:      c.MemoryMiB,
-		DNS:            dns,
-		ExtraBootArgs:  c.BootArgs,
-		Logger:         logger.WithGroup("firecracker"),
-	})
-	slots, err := network.NewAllocator(prefix, c.TapPrefix, maxVMs)
-	if err != nil {
-		return nil, err
-	}
-	if boot {
-		if err := launcher.CleanupStale(ctx, c.TapPrefix); err != nil {
-			return nil, fmt.Errorf("failed to clean up after an earlier run: %w", err)
-		}
-		if err := firecracker.PruneLogs(logDir, consoleLogRetention); err != nil {
-			logger.Warn("Failed to remove old console logs", slog.String("error", err.Error()))
-		}
 	}
 	host.launcher = &fcLauncher{launcher: launcher, slots: slots, kernel: img.Kernel, rootfs: rootfs}
 	ok = true

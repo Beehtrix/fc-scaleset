@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -316,8 +317,32 @@ func run(ctx context.Context, c Config) error {
 		logger.Info("Using runner scale set", slog.Int("scaleSetID", scaleSet.ID), slog.Bool("created", true))
 	} else {
 		logger.Info("Using runner scale set", slog.Int("scaleSetID", scaleSet.ID), slog.Bool("created", false))
+		if want := c.BuildLabels(); labelsDiffer(scaleSet.Labels, want) {
+			// GitHub keeps the labels a scale set was created with: updates
+			// ignore them.
+			logger.Warn("The scale set's labels on GitHub differ from --labels, and GitHub doesn't change the labels of an existing scale set. "+
+				"Jobs are only routed by the labels on GitHub. To use the new labels, stop, run the delete command, and start again.",
+				slog.Any("labelsOnGitHub", labelNames(scaleSet.Labels)),
+				slog.Any("configuredLabels", labelNames(want)),
+			)
+		}
+		if !scaleSet.RunnerSetting.DisableUpdate {
+			// The images pin the runner version, so runners must not update themselves.
+			logger.Info("Turning off runner self-updates for the scale set")
+			scaleSet, err = client.UpdateRunnerScaleSet(ctx, scaleSet.ID, &scaleset.RunnerScaleSet{
+				Name:          scaleSet.Name,
+				RunnerGroupID: scaleSet.RunnerGroupID,
+				Labels:        scaleSet.Labels,
+				RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
+			})
+			if err != nil {
+				return fmt.Errorf("failed to update runner scale set: %w", err)
+			}
+		}
 	}
 	client.SetSystemInfo(systemInfo(scaleSet.ID))
+
+	go host.pruneLogsEvery(ctx, logger, time.Hour)
 
 	journal := &runnerJournal{dir: host.runnersDir, logger: logger}
 	removeRecordedRunners(ctx, logger, client, journal)
@@ -371,6 +396,22 @@ func run(ctx context.Context, c Config) error {
 		return fmt.Errorf("listener run failed: %w", err)
 	}
 	return nil
+}
+
+// labelsDiffer reports whether two label sets have different names, in any order.
+func labelsDiffer(have, want []scaleset.Label) bool {
+	a, b := labelNames(have), labelNames(want)
+	slices.Sort(a)
+	slices.Sort(b)
+	return !slices.Equal(a, b)
+}
+
+func labelNames(labels []scaleset.Label) []string {
+	names := make([]string, len(labels))
+	for i, l := range labels {
+		names[i] = l.Name
+	}
+	return names
 }
 
 // removeRecordedRunners removes runners that an earlier run registered and

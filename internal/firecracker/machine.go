@@ -31,6 +31,10 @@ const (
 // a guest reboot end the microVM, which is how a finished runner stops it.
 const BaseBootArgs = "console=ttyS0 reboot=k panic=1 pci=off"
 
+// DefaultLogLimit caps each microVM's console log. A guest can write to its
+// console as fast as it likes, so the host must not keep all of it.
+const DefaultLogLimit = 32 << 20
+
 var validID = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
 
 // Config holds the settings shared by every microVM a Launcher starts.
@@ -42,6 +46,9 @@ type Config struct {
 	ChrootBase string
 	// LogDir receives one console log per microVM, <id>.log.
 	LogDir string
+	// LogLimit caps each console log, in bytes; later output is dropped.
+	// Zero means DefaultLogLimit.
+	LogLimit int64
 	// UIDBase plus the slot index is the user and group each Firecracker
 	// process runs as, so microVMs don't share a UID.
 	UIDBase   int
@@ -87,6 +94,9 @@ func NewLauncher(cfg Config) *Launcher {
 	}
 	if cfg.SocketTimeout == 0 {
 		cfg.SocketTimeout = 10 * time.Second
+	}
+	if cfg.LogLimit == 0 {
+		cfg.LogLimit = DefaultLogLimit
 	}
 	return &Launcher{cfg: cfg, taps: network.Taps{Run: cfg.Run}}
 }
@@ -170,9 +180,9 @@ func (l *Launcher) start(ctx context.Context, spec Spec, uid int, root string, c
 	if err != nil {
 		return nil, err
 	}
-	var output io.Writer = logFile
+	var output io.Writer = &cappedWriter{w: logFile, remaining: l.cfg.LogLimit}
 	if spec.Console != nil {
-		output = io.MultiWriter(logFile, spec.Console)
+		output = io.MultiWriter(output, spec.Console)
 	}
 
 	cmd := exec.Command(l.cfg.JailerBin,
@@ -252,6 +262,30 @@ func (l *Launcher) configure(ctx context.Context, c *Client, spec Spec) error {
 		}
 	}
 	return nil
+}
+
+// cappedWriter writes up to remaining bytes to w and drops the rest. It never
+// fails, so a full log can't block or kill Firecracker.
+type cappedWriter struct {
+	w         io.Writer
+	remaining int64
+	truncated bool
+}
+
+func (c *cappedWriter) Write(p []byte) (int, error) {
+	if c.remaining > 0 {
+		chunk := p[:min(int64(len(p)), c.remaining)]
+		n, _ := c.w.Write(chunk)
+		c.remaining -= int64(n)
+		if n < len(chunk) {
+			c.remaining = 0
+		}
+	}
+	if c.remaining <= 0 && !c.truncated {
+		c.truncated = true
+		_, _ = io.WriteString(c.w, "\n[firecracker-scaleset: console log limit reached; further output dropped]\n")
+	}
+	return len(p), nil
 }
 
 func waitForSocket(ctx context.Context, path string, exited <-chan struct{}, timeout time.Duration) error {

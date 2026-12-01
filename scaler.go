@@ -28,6 +28,11 @@ const completionGrace = 30 * time.Second
 // stopGrace is how long Stop waits for a guest to reboot before killing it.
 const stopGrace = 10 * time.Second
 
+// earlyExitMemory is how long the scaler remembers a runner whose microVM
+// ended before its JobStarted message arrived. A short job can finish, and its
+// guest reboot, before that message is delivered.
+const earlyExitMemory = 10 * time.Minute
+
 // VM is a running microVM, as the scaler sees it.
 type VM interface {
 	Done() <-chan struct{}
@@ -101,6 +106,9 @@ type Scaler struct {
 	assignedJobs   int
 	haveStatistics bool
 	launchFailures int
+	// earlyExits: runners whose microVM ended while they were still idle, and
+	// when. A late job message for one of them shows its job did run.
+	earlyExits map[string]time.Time
 
 	mu      sync.Mutex
 	runners map[string]*runner
@@ -244,7 +252,10 @@ func (s *Scaler) startRunner(ctx context.Context) error {
 	}
 	// Recorded before the microVM starts, so a crash can't leave an
 	// unrecorded registration behind.
-	s.journal.add(name, runnerID)
+	if err := s.journal.add(name, runnerID); err != nil {
+		s.removeRegistration(context.WithoutCancel(ctx), name, runnerID)
+		return fmt.Errorf("failed to record runner %s: %w", name, err)
+	}
 
 	vm, err := s.launcher.Launch(ctx, name, jit.EncodedJITConfig)
 	if err != nil {
@@ -287,14 +298,25 @@ func (s *Scaler) watch(r *runner) {
 		return
 	}
 
+	// Under scaleMu, so job messages see the runner either as running or as
+	// an early exit, never as neither.
+	s.scaleMu.Lock()
 	s.mu.Lock()
 	delete(s.runners, r.name)
 	phase, deregistered := r.phase, r.deregistered
 	s.mu.Unlock()
-
 	earlyExit := phase == phaseIdle
 	if earlyExit {
-		s.logger.Warn("Runner's microVM exited before it ran a job", slog.String("name", r.name), slog.String("consoleLog", r.vm.LogPath()))
+		// Counted as a failed launch, unless a late job message shows the job
+		// ran, and replaced on the next message rather than now, so a broken
+		// image or network doesn't boot microVMs in a tight loop.
+		s.launchFailures++
+		s.rememberEarlyExit(r.name)
+	}
+	s.scaleMu.Unlock()
+
+	if earlyExit {
+		s.logger.Warn("Runner's microVM exited before its job was reported as started", slog.String("name", r.name), slog.String("consoleLog", r.vm.LogPath()))
 	} else {
 		s.logger.Info("Runner's microVM exited", slog.String("name", r.name))
 	}
@@ -305,19 +327,41 @@ func (s *Scaler) watch(r *runner) {
 	} else {
 		s.removeRegistration(s.ctx, r.name, r.id)
 	}
+	if earlyExit {
+		return
+	}
 
 	s.scaleMu.Lock()
 	defer s.scaleMu.Unlock()
-	if earlyExit {
-		// Counted as a failed launch, and replaced on the next message rather
-		// than now, so a broken image or network doesn't boot microVMs in a
-		// tight loop.
-		s.launchFailures++
-		return
-	}
 	if err := s.reconcile(s.ctx); err != nil && s.ctx.Err() == nil {
 		s.logger.Error("Failed to reconcile after a microVM exited", slog.String("error", err.Error()))
 	}
+}
+
+// rememberEarlyExit records a runner that ended while idle. Callers hold scaleMu.
+func (s *Scaler) rememberEarlyExit(name string) {
+	if s.earlyExits == nil {
+		s.earlyExits = make(map[string]time.Time)
+	}
+	now := s.now()
+	for n, at := range s.earlyExits {
+		if now.Sub(at) > earlyExitMemory {
+			delete(s.earlyExits, n)
+		}
+	}
+	s.earlyExits[name] = now
+}
+
+// jobRanOnExitedRunner handles a job message for a runner whose microVM has
+// already ended: the job ran, so the exit wasn't a failed launch. Callers
+// hold scaleMu. Reports whether name was such a runner.
+func (s *Scaler) jobRanOnExitedRunner(name string) bool {
+	if _, ok := s.earlyExits[name]; !ok {
+		return false
+	}
+	delete(s.earlyExits, name)
+	s.launchFailures = 0
+	return true
 }
 
 // removeRegistration removes a runner from GitHub, unless it's already gone,
@@ -341,7 +385,9 @@ func (s *Scaler) handleJobStarted(ctx context.Context, job *scaleset.JobStarted)
 	)
 	r := s.lookup(job.RunnerName)
 	if r == nil {
-		s.logger.Warn("Job started on an unknown runner", slog.String("runnerName", job.RunnerName))
+		if !s.jobRanOnExitedRunner(job.RunnerName) {
+			s.logger.Warn("Job started on an unknown runner", slog.String("runnerName", job.RunnerName))
+		}
 		return
 	}
 	s.setPhase(r, phaseBusy)
@@ -364,6 +410,7 @@ func (s *Scaler) handleJobCompleted(ctx context.Context, job *scaleset.JobComple
 	r := s.lookup(job.RunnerName)
 	if r == nil {
 		// Its microVM already exited, or the job never reached a runner.
+		s.jobRanOnExitedRunner(job.RunnerName)
 		return
 	}
 	s.mu.Lock()

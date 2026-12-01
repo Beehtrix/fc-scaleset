@@ -185,6 +185,17 @@ func TestPruneLogs(t *testing.T) {
 	assert.NoError(t, PruneLogs(filepath.Join(dir, "missing"), time.Hour))
 }
 
+func TestCappedWriter(t *testing.T) {
+	var buf strings.Builder
+	w := &cappedWriter{w: &buf, remaining: 10}
+	for _, chunk := range []string{"12345", "67890ab", "cd"} {
+		n, err := w.Write([]byte(chunk))
+		require.NoError(t, err)
+		assert.Equal(t, len(chunk), n)
+	}
+	assert.Equal(t, "1234567890\n[firecracker-scaleset: console log limit reached; further output dropped]\n", buf.String())
+}
+
 func TestStartRejectsInvalidID(t *testing.T) {
 	_, err := NewLauncher(Config{}).Start(context.Background(), Spec{ID: "bad id/../x"})
 	assert.ErrorContains(t, err, "invalid microVM ID")

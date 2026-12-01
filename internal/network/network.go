@@ -150,6 +150,11 @@ func ValidateTapPrefix(prefix string) error {
 			return fmt.Errorf("tap prefix %q may only contain a-z, 0-9 and -", prefix)
 		}
 	}
+	// Otherwise prefix "fcs1" slot 0 (fcs10) would look like slot 10 of
+	// prefix "fcs", and one instance's cleanup would delete the other's taps.
+	if last := prefix[len(prefix)-1]; last >= '0' && last <= '9' {
+		return fmt.Errorf("tap prefix %q must not end in a digit", prefix)
+	}
 	return nil
 }
 

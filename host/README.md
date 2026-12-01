@@ -57,8 +57,10 @@ its NAT, only make outgoing connections.
 - Installs [network-up](network-up) and `/etc/firecracker-scaleset/network.env`.
 - Installs [firecracker-scaleset.service](firecracker-scaleset.service) and,
   the first time, `/etc/firecracker-scaleset/env` from
-  [the example](firecracker-scaleset.env.example). With `--no-service`, it
-  applies the network rules right away instead (for CI and smoke tests).
+  [the example](firecracker-scaleset.env.example), unless you pass
+  `--no-service` (for CI and smoke tests).
+- Applies the network rules right away; the service applies them again at
+  every start, so they survive reboots.
 
 ## Networking
 
@@ -136,7 +138,8 @@ spare.
 ## More than one scale set per server
 
 Run one service per scale set, each with its own `--state-dir`,
-`--tap-prefix` (starting with `fcs`, such as `fcsb`) and `--subnet` (inside
+`--tap-prefix` (starting with `fcs` and not ending in a digit, such as
+`fcsb`) and `--subnet` (inside
 `172.16.0.0/12`, such as `172.17.0.0/16`), for example as copies of the unit
 with other env files. The process takes a lock on its state directory and tap
 prefix, so two instances can't use the same ones. Share `--jail-uid-base`
@@ -149,7 +152,8 @@ give the second instance, for example, `--jail-uid-base 20000`.
   warning with the console log's path for every microVM that ended before it
   ran a job.
 - `/var/lib/firecracker-scaleset/logs/<runner>.log`: the guest's serial
-  console (kernel, systemd warnings, `fc-runner`) and Firecracker's messages.
+  console (kernel, systemd warnings, `fc-runner`) and Firecracker's messages,
+  up to 32 MiB per microVM. Logs older than 7 days are removed hourly.
 - `sudo firecracker-scaleset smoke` (with the service stopped): boots the
   image and runs its smoke test, with the console in your terminal.
 - `sudo nft list table inet firecracker_scaleset`: the guest network rules.

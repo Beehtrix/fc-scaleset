@@ -6,8 +6,7 @@
 #
 #   sudo host/setup.sh [--no-service] [--uplink <interface>]
 #
-#   --no-service   skip the systemd service and env file (for CI and smoke tests);
-#                  network-up is applied right away instead
+#   --no-service   skip the systemd service and env file (for CI and smoke tests)
 #   --uplink       interface for the guests' NAT (default: the default route's)
 #
 # Then install the firecracker-scaleset binary in /usr/local/bin, fill in
@@ -104,16 +103,17 @@ if ((service)); then
     log "edit /etc/firecracker-scaleset/env before starting the service"
   fi
   systemctl daemon-reload
-else
-  /usr/local/libexec/firecracker-scaleset/network-up
 fi
+# Now, not only when the service starts: smoke tests and runs by hand need
+# NAT and the guest isolation rules too.
+/usr/local/libexec/firecracker-scaleset/network-up
 
 state=/var/lib/firecracker-scaleset
 install -d -m 0755 "$state"
 fstype=$(findmnt -n -o FSTYPE --target "$state")
 if [[ $fstype != xfs && $fstype != btrfs ]]; then
   log "note: $state is on $fstype, so every microVM gets a full copy of the root file"
-  log "      system's data (a few seconds). On XFS or btrfs the copy is instant; see"
+  log "      system's data (seconds each, longer in parallel). On XFS or btrfs the copy is instant; see"
   log "      'Scratch storage' in host/README.md."
 fi
 if [[ ! -x /usr/local/bin/firecracker-scaleset ]]; then
