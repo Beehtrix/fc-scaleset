@@ -81,10 +81,16 @@ host/setup.sh                       # KVM check, firecracker + jailer, networkin
 go build -o /usr/local/bin/firecracker-scaleset .
 firecracker-scaleset smoke          # optional: boot the default image once and test it
 
-$EDITOR /etc/firecracker-scaleset/env    # URL, scale set name, credentials, sizes
+$EDITOR /etc/firecracker-scaleset/env    # URL, scale set name, credentials, sizes: see host/README.md#the-env-file
 systemctl enable --now firecracker-scaleset
 journalctl -u firecracker-scaleset -f
 ```
+
+The env file holds the command line flags in `FCS_ARGS`, one per line, and
+optionally `GITHUB_TOKEN`. Its format, examples for organization,
+repository and enterprise scale sets, and the permissions each needs are in
+[host/README.md](host/README.md#the-env-file); the installed file is a
+commented copy of [host/firecracker-scaleset.env.example](host/firecracker-scaleset.env.example).
 
 Then target the scale set from a workflow:
 
