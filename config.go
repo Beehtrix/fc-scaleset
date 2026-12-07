@@ -13,12 +13,12 @@ import (
 
 	"github.com/actions/scaleset"
 
-	"github.com/pipelineorbit/firecrackerscaleset/internal/network"
+	"github.com/pipelineorbit/fc-scaleset/internal/network"
 )
 
 const (
-	defaultImage          = "ghcr.io/pipelineorbit/firecrackerscaleset/ubuntu-24.04:latest"
-	defaultStateDir       = "/var/lib/firecracker-scaleset"
+	defaultImage          = "ghcr.io/pipelineorbit/fc-runner-images/ubuntu-24.04:latest"
+	defaultStateDir       = "/var/lib/fc-scaleset"
 	defaultFirecrackerBin = "/usr/local/bin/firecracker"
 	defaultJailerBin      = "/usr/local/bin/jailer"
 	defaultSubnet         = "172.16.0.0/16"

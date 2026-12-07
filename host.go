@@ -16,15 +16,16 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/pipelineorbit/firecrackerscaleset/internal/firecracker"
-	"github.com/pipelineorbit/firecrackerscaleset/internal/image"
-	"github.com/pipelineorbit/firecrackerscaleset/internal/network"
+	"github.com/pipelineorbit/fc-scaleset/internal/firecracker"
+	"github.com/pipelineorbit/fc-scaleset/internal/image"
+	"github.com/pipelineorbit/fc-scaleset/internal/network"
 )
 
 // consoleLogRetention is how long microVM console logs are kept.
 const consoleLogRetention = 7 * 24 * time.Hour
 
-// Guest result lines printed by images/ubuntu/files/fc-runner.
+// Guest result lines printed by fc-runner in the guest image; part of the
+// boot contract in pipelineorbit/fc-runner-images.
 const (
 	smokePassLine = "fc-runner: smoke test PASS"
 	smokeFailLine = "fc-runner: smoke test FAIL"

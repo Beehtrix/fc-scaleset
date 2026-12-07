@@ -1,4 +1,4 @@
-module github.com/pipelineorbit/firecrackerscaleset
+module github.com/pipelineorbit/fc-scaleset
 
 go 1.27.3
 

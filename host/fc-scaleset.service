@@ -1,15 +1,15 @@
 [Unit]
 Description=GitHub Actions runners in Firecracker microVMs
-Documentation=https://github.com/pipelineorbit/firecrackerscaleset
+Documentation=https://github.com/pipelineorbit/fc-scaleset
 Wants=network-online.target
 After=network-online.target nftables.service docker.service
 
 [Service]
 Type=exec
 # FCS_ARGS (the command line flags) and the GitHub credentials.
-EnvironmentFile=/etc/firecracker-scaleset/env
-ExecStartPre=/usr/local/libexec/firecracker-scaleset/network-up
-ExecStart=/usr/local/bin/firecracker-scaleset $FCS_ARGS
+EnvironmentFile=/etc/fc-scaleset/env
+ExecStartPre=/usr/local/libexec/fc-scaleset/network-up
+ExecStart=/usr/local/bin/fc-scaleset $FCS_ARGS
 Restart=on-failure
 RestartSec=15
 # SIGTERM goes to the service only: it stops its microVMs and removes their

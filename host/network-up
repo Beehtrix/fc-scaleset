@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Host networking for firecracker-scaleset's microVMs. firecracker-scaleset.service
+# Host networking for fc-scaleset's microVMs. fc-scaleset.service
 # runs it before every start, so it survives reboots; running it again is safe.
 #
 # - IPv4 forwarding on.
@@ -10,21 +10,21 @@
 #   send mail on port 25.
 # - If Docker runs on the host, its FORWARD policy (drop) gets an exception.
 #
-# Settings, from the environment or /etc/firecracker-scaleset/network.env:
+# Settings, from the environment or /etc/fc-scaleset/network.env:
 #   UPLINK      interface with the default route (detected when empty)
 #   TAP_MATCH   nftables pattern for the guests' tap devices (fcs*)
 #   GUEST_RANGE range that contains every --subnet in use (172.16.0.0/12)
 set -euo pipefail
 
-if [[ -f /etc/firecracker-scaleset/network.env ]]; then
+if [[ -f /etc/fc-scaleset/network.env ]]; then
   # shellcheck source=/dev/null
-  source /etc/firecracker-scaleset/network.env
+  source /etc/fc-scaleset/network.env
 fi
 TAP_MATCH=${TAP_MATCH:-fcs*}
 GUEST_RANGE=${GUEST_RANGE:-172.16.0.0/12}
 UPLINK=${UPLINK:-$(ip -4 route show default | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')}
 [[ -n $UPLINK ]] || {
-  echo "network-up: no default IPv4 route; set UPLINK in /etc/firecracker-scaleset/network.env" >&2
+  echo "network-up: no default IPv4 route; set UPLINK in /etc/fc-scaleset/network.env" >&2
   exit 1
 }
 
@@ -32,9 +32,9 @@ sysctl -q -w net.ipv4.ip_forward=1
 
 # Replaces the whole table, so changed settings take effect.
 nft -f - <<EOF
-table inet firecracker_scaleset
-delete table inet firecracker_scaleset
-table inet firecracker_scaleset {
+table inet fc_scaleset
+delete table inet fc_scaleset
+table inet fc_scaleset {
   set blocked {
     type ipv4_addr
     flags interval

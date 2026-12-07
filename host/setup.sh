@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prepares a server to run firecracker-scaleset: checks KVM, installs the
+# Prepares a server to run fc-scaleset: checks KVM, installs the
 # packages it needs, firecracker and jailer (FIRECRACKER_VERSION in
 # versions.env), the host networking (network-up) and the systemd service.
 # Tested on Ubuntu 24.04 and Debian 12, as Hetzner's installimage sets them up.
@@ -9,8 +9,8 @@
 #   --no-service   skip the systemd service and env file (for CI and smoke tests)
 #   --uplink       interface for the guests' NAT (default: the default route's)
 #
-# Then install the firecracker-scaleset binary in /usr/local/bin, fill in
-# /etc/firecracker-scaleset/env and run `systemctl enable --now firecracker-scaleset`.
+# Then install the fc-scaleset binary in /usr/local/bin, fill in
+# /etc/fc-scaleset/env and run `systemctl enable --now fc-scaleset`.
 # Running it again is safe, and updates firecracker and jailer.
 set -Eeuo pipefail
 shopt -s inherit_errexit
@@ -77,18 +77,18 @@ install -m 0755 "$tmp/release-$tag-x86_64/jailer-$tag-x86_64" /usr/local/bin/jai
 log "$(/usr/local/bin/firecracker --version | head -n 1)"
 
 log "turning on IPv4 forwarding"
-cat >/etc/sysctl.d/90-firecracker-scaleset.conf <<EOF
-# From firecracker-scaleset's host/setup.sh: microVMs reach the internet through NAT.
+cat >/etc/sysctl.d/90-fc-scaleset.conf <<EOF
+# From fc-scaleset's host/setup.sh: microVMs reach the internet through NAT.
 net.ipv4.ip_forward = 1
 EOF
-sysctl -q -p /etc/sysctl.d/90-firecracker-scaleset.conf
+sysctl -q -p /etc/sysctl.d/90-fc-scaleset.conf
 
 log "installing network-up"
-install -d -m 0755 /etc/firecracker-scaleset /usr/local/libexec/firecracker-scaleset
-install -m 0755 "$here/network-up" /usr/local/libexec/firecracker-scaleset/network-up
-if [[ ! -f /etc/firecracker-scaleset/network.env || -n $uplink ]]; then
-  cat >/etc/firecracker-scaleset/network.env <<EOF
-# Read by /usr/local/libexec/firecracker-scaleset/network-up. See host/network-up.
+install -d -m 0755 /etc/fc-scaleset /usr/local/libexec/fc-scaleset
+install -m 0755 "$here/network-up" /usr/local/libexec/fc-scaleset/network-up
+if [[ ! -f /etc/fc-scaleset/network.env || -n $uplink ]]; then
+  cat >/etc/fc-scaleset/network.env <<EOF
+# Read by /usr/local/libexec/fc-scaleset/network-up. See host/network-up.
 UPLINK=$uplink
 TAP_MATCH="fcs*"
 GUEST_RANGE=172.16.0.0/12
@@ -96,19 +96,19 @@ EOF
 fi
 
 if ((service)); then
-  log "installing firecracker-scaleset.service"
-  install -m 0644 "$here/firecracker-scaleset.service" /etc/systemd/system/firecracker-scaleset.service
-  if [[ ! -f /etc/firecracker-scaleset/env ]]; then
-    install -m 0600 "$here/firecracker-scaleset.env.example" /etc/firecracker-scaleset/env
-    log "edit /etc/firecracker-scaleset/env before starting the service"
+  log "installing fc-scaleset.service"
+  install -m 0644 "$here/fc-scaleset.service" /etc/systemd/system/fc-scaleset.service
+  if [[ ! -f /etc/fc-scaleset/env ]]; then
+    install -m 0600 "$here/fc-scaleset.env.example" /etc/fc-scaleset/env
+    log "edit /etc/fc-scaleset/env before starting the service"
   fi
   systemctl daemon-reload
 fi
 # Now, not only when the service starts: smoke tests and runs by hand need
 # NAT and the guest isolation rules too.
-/usr/local/libexec/firecracker-scaleset/network-up
+/usr/local/libexec/fc-scaleset/network-up
 
-state=/var/lib/firecracker-scaleset
+state=/var/lib/fc-scaleset
 install -d -m 0755 "$state"
 fstype=$(findmnt -n -o FSTYPE --target "$state")
 if [[ $fstype != xfs && $fstype != btrfs ]]; then
@@ -116,7 +116,7 @@ if [[ $fstype != xfs && $fstype != btrfs ]]; then
   log "      system's data (seconds each, longer in parallel). On XFS or btrfs the copy is instant; see"
   log "      'Scratch storage' in host/README.md."
 fi
-if [[ ! -x /usr/local/bin/firecracker-scaleset ]]; then
-  log "next: install the firecracker-scaleset binary in /usr/local/bin"
+if [[ ! -x /usr/local/bin/fc-scaleset ]]; then
+  log "next: install the fc-scaleset binary in /usr/local/bin"
 fi
 log "done"

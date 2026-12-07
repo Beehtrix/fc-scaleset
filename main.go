@@ -18,7 +18,7 @@ import (
 	"github.com/spf13/pflag"
 )
 
-const applicationName = "firecracker-scaleset"
+const applicationName = "fc-scaleset"
 
 var (
 	version   = "dev"

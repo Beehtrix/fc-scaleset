@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pipelineorbit/firecrackerscaleset/internal/network"
+	"github.com/pipelineorbit/fc-scaleset/internal/network"
 )
 
 // File names inside each microVM's jail. Paths sent to the API are relative
@@ -283,7 +283,7 @@ func (c *cappedWriter) Write(p []byte) (int, error) {
 	}
 	if c.remaining <= 0 && !c.truncated {
 		c.truncated = true
-		_, _ = io.WriteString(c.w, "\n[firecracker-scaleset: console log limit reached; further output dropped]\n")
+		_, _ = io.WriteString(c.w, "\n[fc-scaleset: console log limit reached; further output dropped]\n")
 	}
 	return len(p), nil
 }
