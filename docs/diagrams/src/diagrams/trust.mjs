@@ -1,0 +1,64 @@
+import { colors, muted } from '../sketch.mjs';
+
+export const meta = {
+  width: 1280,
+  height: 790,
+  title: 'Trust boundaries and where secrets live',
+  description: 'The controller host holds the GitHub credentials, the CA key, the UI password hash and, in memory, JIT configs until a microVM boots; its database holds only hashes and history. Each server holds its own server token and the CA certificate, and JIT configs for its own runners in memory. A microVM holds its own JIT config in MMDS until its job starts and can\'t reach the host, other microVMs or private ranges. Agents reach the controller over TLS 1.3 with a pinned CA and a server token; you reach the UI with a password and a session cookie.',
+};
+
+function lock(d, x, y, c = 'ink') {
+  const stroke = c === 'ink' ? '#1e1e1e' : colors[c].accent;
+  d.draw(d.gen.rectangle(x - 9, y - 2, 18, 14, d.opts('lockbody', `${x},${y}`, { fill: stroke, fillStyle: 'solid', stroke, strokeWidth: 1.2, roughness: 0.5 })));
+  d.draw(d.gen.arc(x, y - 2, 12, 16, Math.PI, 2 * Math.PI, false, d.opts('lockarc', `${x},${y}`, { stroke, strokeWidth: 2, roughness: 0.4 })));
+}
+
+export default function (d) {
+  d.text(40, 36, 'Trust boundaries', { size: 30, anchor: 'start' });
+  d.text(40, 68, 'GitHub credentials stay on the controller. Servers get only what their own microVMs need.', { size: 17, anchor: 'start', fill: muted });
+
+  const gh = d.cloud({ x: 470, y: 92, w: 340, h: 116, label: 'GitHub', size: 22 });
+
+  d.group({ x: 30, y: 240, w: 570, h: 390, label: 'controller host: protect it like the GitHub credentials' });
+  const ctl = d.box({ x: 60, y: 276, w: 240, h: 72, color: 'blue', label: 'controller', sub: 'its own unprivileged user', size: 20 });
+  d.box({
+    x: 60, y: 370, w: 510, h: 212, color: 'white', radius: 12, label: 'holds', size: 18, labelY: 392,
+    items: [
+      '\u2022 GitHub App keys and tokens: files only it can read',
+      '\u2022 the CA key, and the UI password as a bcrypt hash',
+      '\u2022 JIT configs in memory, until each microVM is up',
+      '\u2022 the database: token and session hashes, history;',
+      '   repository and workflow names, as in today\'s logs',
+      '\u2022 never: secrets in the config file or the database',
+    ],
+  });
+
+  d.group({ x: 650, y: 240, w: 600, h: 520, label: 'each server' });
+  const agent = d.box({ x: 680, y: 276, w: 200, h: 72, color: 'green', label: 'agent', sub: 'root', size: 20 });
+  d.box({
+    x: 680, y: 370, w: 540, h: 170, color: 'white', radius: 12, label: 'holds', size: 18, labelY: 392,
+    items: [
+      '\u2022 its own server token, and the CA certificate (mode 0600)',
+      '\u2022 JIT configs of its own runners, in memory',
+      '\u2022 labels set by the controller, from its join token',
+      '\u2022 can\'t see other servers\' work, get GitHub',
+      '   credentials, register runners or claim labels',
+    ],
+  });
+  d.group({ x: 680, y: 566, w: 540, h: 176, label: 'each microVM', color: 'teal' });
+  d.text(700, 604, '\u2022 its own JIT config, in MMDS until its job starts (as today)', { size: 16, anchor: 'start' });
+  d.text(700, 632, '\u2022 Firecracker, jailer\'s chroot and seccomp, its own UID', { size: 16, anchor: 'start' });
+  d.text(700, 660, '\u2022 can\'t reach the host, other microVMs, private ranges', { size: 16, anchor: 'start' });
+  d.text(700, 688, '   or port 25', { size: 16, anchor: 'start' });
+  d.text(700, 716, '\u2022 a job has passwordless sudo: the microVM is the boundary', { size: 16, anchor: 'start' });
+
+  d.arrow(ctl, gh, { fromSide: 'top', fromT: 0.5, toSide: 'left', toT: 0.6, via: [{ x: 180, y: 162 }], head: 'both', label: 'HTTPS, App or token', labelAt: 0.25, labelDx: 82, labelDy: 0 });
+  lock(d, 180, 222);
+  d.arrow(agent, ctl, { label: 'TLS 1.3, pinned CA,\nserver token, run ID', labelDy: -26 });
+  lock(d, 625, 312, 'green');
+  d.arrow({ x: 1150, y: 560 }, gh, { toSide: 'right', toT: 0.6, via: [{ x: 1150, y: 162 }], dashed: true, color: 'violet', label: 'its runner only', labelAt: 0.35, labelDx: 56, labelDy: 0 });
+
+  const you = d.browser({ x: 60, y: 668, w: 170, h: 90, label: 'you' });
+  d.arrow(you, { x: 300, y: 632 }, { fromSide: 'right', fromT: 0.4, via: [{ x: 300, y: 704 }], label: 'password, HttpOnly cookie,\nTLS unless on loopback', labelAt: 0.1, labelDx: 92, labelDy: 0, labelAnchor: 'start' });
+  lock(d, 300, 650, 'pink');
+}
