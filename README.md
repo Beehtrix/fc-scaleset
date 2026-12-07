@@ -1,23 +1,23 @@
-# firecrackerscaleset
+# fc-scaleset
 
 Ephemeral GitHub Actions runners in [Firecracker](https://firecracker-microvm.github.io/)
 microVMs, on a dedicated server you run (a Hetzner box, for example). Every job
 gets a fresh microVM with its own kernel, which is thrown away afterwards, the
 way GitHub-hosted runners behave.
 
-The repository has two parts:
+`fc-scaleset` is a Go command that registers a
+[runner scale set](https://github.com/actions/scaleset), listens for jobs and
+boots one microVM per runner. It's the Firecracker counterpart of the
+[scale set Docker example](https://github.com/actions/scaleset/tree/main/examples/dockerscaleset):
+same flags and scaling, microVMs instead of containers.
 
-- **`firecracker-scaleset`**, a Go command that registers a
-  [runner scale set](https://github.com/actions/scaleset), listens for jobs and
-  boots one microVM per runner. It's the Firecracker counterpart of the
-  [scale set Docker example](https://github.com/actions/scaleset/tree/main/examples/dockerscaleset):
-  same flags and scaling, microVMs instead of containers.
-- **Guest images** for Ubuntu 24.04 and 26.04: a kernel and an ext4 root file
-  system with the runner, Docker and the usual tools, the same software as
-  [pipelineorbit/runner-images](https://github.com/pipelineorbit/runner-images).
-  CI builds them, boots each one in a microVM to test it, and publishes them to
-  GHCR as OCI artifacts, which `firecracker-scaleset` pulls. See
-  [images/README.md](images/README.md).
+The guest images it boots come from
+[pipelineorbit/fc-runner-images](https://github.com/pipelineorbit/fc-runner-images):
+Ubuntu 24.04 and 26.04, a kernel and an ext4 root file system with the runner,
+Docker and the usual tools, published to GHCR as OCI artifacts. They're
+independent of this repository; any image that follows the
+[boot contract](https://github.com/pipelineorbit/fc-runner-images#boot-contract)
+works with `--image`.
 
 > Status: early. It runs one scale set per process on one server, keeps its
 > state in memory (plus a small journal for cleanup after a crash) and has no
@@ -25,7 +25,7 @@ The repository has two parts:
 
 ```mermaid
 flowchart LR
-  GH[GitHub Actions] <-- "long poll (outbound only)" --> S[firecracker-scaleset]
+  GH[GitHub Actions] <-- "long poll (outbound only)" --> S[fc-scaleset]
   S -- "JIT config" --> GH
   REG[(GHCR: kernel + rootfs)] -- "pull at startup" --> S
   S -- "jailer + Firecracker API" --> VM1["microVM: one job"]
@@ -49,10 +49,10 @@ flowchart LR
    command line.
 4. In the guest, `fc-runner.service` reads the JIT config from MMDS, blocks
    the metadata address so job steps can't read it, and runs the runner once.
-   When the job starts, `firecracker-scaleset` also clears the metadata, in
+   When the job starts, `fc-scaleset` also clears the metadata, in
    case a job with sudo removes the block.
 5. After the job the runner exits, the guest reboots, and because it runs with
-   `reboot=k`, Firecracker exits. `firecracker-scaleset` deletes the jail and
+   `reboot=k`, Firecracker exits. `fc-scaleset` deletes the jail and
    tap device and starts a new microVM if one is needed.
 
 Every connection is outbound: GitHub, the registry, and the guests' NATed
@@ -63,7 +63,7 @@ traffic. The server needs no open ports.
 - An x86_64 Linux server with KVM (`/dev/kvm`): bare metal, or a VM with nested
   virtualization. Ubuntu 24.04 or Debian 12; [host/setup.sh](host/setup.sh)
   installs the rest. See [host/README.md](host/README.md) for Hetzner.
-- Go 1.27.3 or newer to build `firecracker-scaleset`.
+- Go 1.27.3 or newer to build `fc-scaleset`.
 - A repository, organization or enterprise registration URL and
   [suitable GitHub credentials](https://docs.github.com/en/actions/tutorials/use-actions-runner-controller/authenticate-to-the-api):
   a GitHub App (recommended) or a personal access token.
@@ -74,23 +74,23 @@ traffic. The server needs no open ports.
 On the server, as root:
 
 ```bash
-git clone https://github.com/pipelineorbit/firecrackerscaleset
-cd firecrackerscaleset
+git clone https://github.com/pipelineorbit/fc-scaleset
+cd fc-scaleset
 host/setup.sh                       # KVM check, firecracker + jailer, networking, systemd unit
 
-go build -o /usr/local/bin/firecracker-scaleset .
-firecracker-scaleset smoke          # optional: boot the default image once and test it
+go build -o /usr/local/bin/fc-scaleset .
+fc-scaleset smoke                   # optional: boot the default image once and test it
 
-$EDITOR /etc/firecracker-scaleset/env    # URL, scale set name, credentials, sizes: see host/README.md#the-env-file
-systemctl enable --now firecracker-scaleset
-journalctl -u firecracker-scaleset -f
+$EDITOR /etc/fc-scaleset/env        # URL, scale set name, credentials, sizes: see host/README.md#the-env-file
+systemctl enable --now fc-scaleset
+journalctl -u fc-scaleset -f
 ```
 
 The env file holds the command line flags in `FCS_ARGS`, one per line, and
 optionally `GITHUB_TOKEN`. Its format, examples for organization,
 repository and enterprise scale sets, and the permissions each needs are in
 [host/README.md](host/README.md#the-env-file); the installed file is a
-commented copy of [host/firecracker-scaleset.env.example](host/firecracker-scaleset.env.example).
+commented copy of [host/fc-scaleset.env.example](host/fc-scaleset.env.example).
 
 Then target the scale set from a workflow:
 
@@ -110,11 +110,11 @@ both sets of labels.
 
 ## Run by hand
 
-`firecracker-scaleset` runs as root (jailer, tap devices and image preparation
+`fc-scaleset` runs as root (jailer, tap devices and image preparation
 need it). With a token in `GITHUB_TOKEN`:
 
 ```bash
-sudo -E firecracker-scaleset \
+sudo -E fc-scaleset \
   --url https://github.com/your-org \
   --name firecracker \
   --max-runners 4 \
@@ -124,12 +124,12 @@ sudo -E firecracker-scaleset \
 With a GitHub App:
 
 ```bash
-sudo firecracker-scaleset \
+sudo fc-scaleset \
   --url https://github.com/your-org \
   --name firecracker \
   --app-client-id Iv23xxxxxxxxxxxxxxxx \
   --app-installation-id 12345678 \
-  --app-private-key-file /etc/firecracker-scaleset/app.pem
+  --app-private-key-file /etc/fc-scaleset/app.pem
 ```
 
 `--token` takes precedence over `GITHUB_TOKEN`, and complete GitHub App
@@ -162,11 +162,11 @@ MicroVMs and the host:
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--image` | `ghcr.io/pipelineorbit/firecrackerscaleset/ubuntu-24.04:latest` | Guest image: an OCI reference, or a directory with `vmlinux` and `rootfs.ext4` (as `build.sh` writes them). |
+| `--image` | `ghcr.io/pipelineorbit/fc-runner-images/ubuntu-24.04:latest` | Guest image: an OCI reference, or a directory with `vmlinux` and `rootfs.ext4` (as [fc-runner-images](https://github.com/pipelineorbit/fc-runner-images)' `build.sh` writes them). |
 | `--vcpus` | `2` | vCPUs per microVM: 1 or an even number up to 32. |
 | `--memory-mib` | `8192` | Memory per microVM. |
 | `--disk-gib` | `40` | Root disk per microVM. Sparse: only written blocks use space. |
-| `--state-dir` | `/var/lib/firecracker-scaleset` | Images, jails, console logs and runner records. |
+| `--state-dir` | `/var/lib/fc-scaleset` | Images, jails, console logs and runner records. |
 | `--firecracker`, `--jailer` | `/usr/local/bin/...` | The binaries `host/setup.sh` installs. |
 | `--subnet` | `172.16.0.0/16` | Each microVM gets a /30 of it. |
 | `--tap-prefix` | `fcs` | Tap devices are `<prefix><slot>`. Must not end in a digit. |
@@ -183,9 +183,9 @@ Other commands:
 
 | Command | Does |
 |---------|------|
-| `firecracker-scaleset delete --url ... --name ...` | Deletes the scale set from GitHub. It fails if there's no scale set with that name in the runner group. |
-| `firecracker-scaleset image pull [--image ...]` | Pulls the image and prepares its root file system, as the main command does at startup. |
-| `firecracker-scaleset smoke [--image ...]` | Boots one microVM that runs the image's smoke test instead of a runner, and exits non-zero if it fails. It uses the same state directory and tap devices as the service, so stop the service first or pass another `--state-dir`, `--tap-prefix` and `--subnet`. |
+| `fc-scaleset delete --url ... --name ...` | Deletes the scale set from GitHub. It fails if there's no scale set with that name in the runner group. |
+| `fc-scaleset image pull [--image ...]` | Pulls the image and prepares its root file system, as the main command does at startup. |
+| `fc-scaleset smoke [--image ...]` | Boots one microVM that runs the image's smoke test instead of a runner, and exits non-zero if it fails. It uses the same state directory and tap devices as the service, so stop the service first or pass another `--state-dir`, `--tap-prefix` and `--subnet`. |
 
 ## Scaling, failures and shutdown
 
@@ -254,9 +254,10 @@ grep -rlE '^#!/usr/bin/env bash' --exclude-dir=.git . | xargs shellcheck
 ```
 
 The Go tests use fakes for GitHub, Firecracker's API and the registry; they
-don't need KVM, root or credentials. Booting a real microVM is covered by
-`./build.sh smoke`, which CI runs on a GitHub-hosted runner with KVM (see
-[images/README.md](images/README.md)).
+don't need KVM, root or credentials. Booting a real microVM is covered by the
+`smoke` job in [CI](.github/workflows/ci.yml): on a GitHub-hosted runner with
+KVM, it runs `host/setup.sh` and `fc-scaleset smoke` with the published
+Ubuntu 24.04 image.
 
 | Path | Contains |
 |------|----------|
@@ -264,6 +265,5 @@ don't need KVM, root or credentials. Booting a real microVM is covered by
 | [internal/firecracker](internal/firecracker) | Jailer and the Firecracker API |
 | [internal/network](internal/network) | Slots, tap devices |
 | [internal/image](internal/image) | Pulling OCI artifacts, preparing root file systems |
-| [images](images) | Guest kernel and Ubuntu root file systems |
 | [host](host) | Server setup, networking, systemd unit |
-| [build.sh](build.sh) | Build, test and push the images |
+| [versions.env](versions.env) | The Firecracker release `host/setup.sh` installs |

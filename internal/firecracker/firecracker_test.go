@@ -17,7 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pipelineorbit/firecrackerscaleset/internal/network"
+	"github.com/pipelineorbit/fc-scaleset/internal/network"
 )
 
 type recordedRequest struct {
@@ -193,7 +193,7 @@ func TestCappedWriter(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, len(chunk), n)
 	}
-	assert.Equal(t, "1234567890\n[firecracker-scaleset: console log limit reached; further output dropped]\n", buf.String())
+	assert.Equal(t, "1234567890\n[fc-scaleset: console log limit reached; further output dropped]\n", buf.String())
 }
 
 func TestStartRejectsInvalidID(t *testing.T) {

@@ -28,10 +28,11 @@ import (
 	"oras.land/oras-go/v2/registry/remote/credentials"
 	"oras.land/oras-go/v2/registry/remote/retry"
 
-	"github.com/pipelineorbit/firecrackerscaleset/internal/network"
+	"github.com/pipelineorbit/fc-scaleset/internal/network"
 )
 
-// Media types of the artifact that build.sh pushes. See images/README.md.
+// Media types of the guest image artifact. pipelineorbit/fc-runner-images
+// publishes it; see "The artifact" in its README.
 const (
 	ArtifactType    = "application/vnd.pipelineorbit.firecracker.image.v1"
 	KernelMediaType = "application/vnd.pipelineorbit.firecracker.kernel.v1+zstd"
@@ -82,8 +83,8 @@ func (s *Store) logger() *slog.Logger {
 }
 
 // Get returns the image named by source: a directory containing vmlinux and
-// rootfs.ext4 (as build.sh writes them), or an OCI reference such as
-// ghcr.io/pipelineorbit/firecrackerscaleset/ubuntu-24.04:latest.
+// rootfs.ext4 (as fc-runner-images' build.sh writes them), or an OCI reference
+// such as ghcr.io/pipelineorbit/fc-runner-images/ubuntu-24.04:latest.
 func (s *Store) Get(ctx context.Context, source string) (*Image, error) {
 	if info, err := os.Stat(source); err == nil && info.IsDir() {
 		return s.Local(source)

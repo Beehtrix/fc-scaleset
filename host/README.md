@@ -1,6 +1,6 @@
 # Server setup
 
-`firecracker-scaleset` needs an x86_64 Linux server with KVM. This is how to
+`fc-scaleset` needs an x86_64 Linux server with KVM. This is how to
 set one up, with notes for a Hetzner dedicated server; any bare-metal server
 (or a VM with nested virtualization) works the same way.
 
@@ -15,8 +15,8 @@ set one up, with notes for a Hetzner dedicated server; any bare-metal server
 3. Log in, clone this repository and run the setup as root:
 
    ```sh
-   git clone https://github.com/pipelineorbit/firecrackerscaleset
-   cd firecrackerscaleset
+   git clone https://github.com/pipelineorbit/fc-scaleset
+   cd fc-scaleset
    sudo host/setup.sh
    ```
 
@@ -24,17 +24,17 @@ set one up, with notes for a Hetzner dedicated server; any bare-metal server
    elsewhere with `GOOS=linux GOARCH=amd64`):
 
    ```sh
-   go build -o firecracker-scaleset . && sudo install -m 0755 firecracker-scaleset /usr/local/bin/
+   go build -o fc-scaleset . && sudo install -m 0755 fc-scaleset /usr/local/bin/
    ```
 
-5. Optionally boot the image once: `sudo firecracker-scaleset smoke`.
-6. Put the GitHub App key in `/etc/firecracker-scaleset/app.pem` (mode 0600),
-   fill in `/etc/firecracker-scaleset/env` (see [The env file](#the-env-file)),
+5. Optionally boot the image once: `sudo fc-scaleset smoke`.
+6. Put the GitHub App key in `/etc/fc-scaleset/app.pem` (mode 0600),
+   fill in `/etc/fc-scaleset/env` (see [The env file](#the-env-file)),
    and start the service:
 
    ```sh
-   sudo systemctl enable --now firecracker-scaleset
-   journalctl -u firecracker-scaleset -f
+   sudo systemctl enable --now fc-scaleset
+   journalctl -u fc-scaleset -f
    ```
 
 Nothing needs to be reachable from the internet. If you use the
@@ -45,8 +45,8 @@ its NAT, only make outgoing connections.
 
 ## The env file
 
-`/etc/firecracker-scaleset/env` holds the service's settings. `setup.sh`
-copies it from [firecracker-scaleset.env.example](firecracker-scaleset.env.example)
+`/etc/fc-scaleset/env` holds the service's settings. `setup.sh`
+copies it from [fc-scaleset.env.example](fc-scaleset.env.example)
 the first time it runs, and leaves your edits alone after that. That example
 explains every setting; this section is the short version.
 
@@ -54,7 +54,7 @@ It has up to three variables:
 
 | Variable | Holds |
 |---|---|
-| `FCS_ARGS` | The command line flags, as in [Flags](../README.md#flags). The service runs `firecracker-scaleset $FCS_ARGS`. |
+| `FCS_ARGS` | The command line flags, as in [Flags](../README.md#flags). The service runs `fc-scaleset $FCS_ARGS`. |
 | `GITHUB_TOKEN` | A personal access token, if you don't use a GitHub App. |
 | `DOCKER_CONFIG` | Optional: a directory whose `config.json` has registry credentials for a private `--image`. Default: `/root/.docker`. |
 
@@ -70,9 +70,9 @@ systemd reads it, not a shell, so:
   Lists such as `--labels` and `--dns` are comma-separated, without spaces.
 
 Keep the file owned by root with mode 0600. After editing it, run
-`sudo systemctl restart firecracker-scaleset`. A misspelled flag or an invalid
+`sudo systemctl restart fc-scaleset`. A misspelled flag or an invalid
 value stops the service before it registers anything, with the reason in
-`journalctl -u firecracker-scaleset` (`unknown flag: --max-runner`,
+`journalctl -u fc-scaleset` (`unknown flag: --max-runner`,
 `invalid configuration: vcpus must be 1 or an even number up to 32, not 3`).
 
 An organization scale set with a GitHub App, four runners of 4 vCPUs and
@@ -85,7 +85,7 @@ FCS_ARGS=\
   --runner-group firecracker \
   --app-client-id Iv23xxxxxxxxxxxxxxxx \
   --app-installation-id 12345678 \
-  --app-private-key-file /etc/firecracker-scaleset/app.pem \
+  --app-private-key-file /etc/fc-scaleset/app.pem \
   --max-runners 4 \
   --vcpus 4 \
   --memory-mib 16384 \
@@ -106,7 +106,7 @@ FCS_ARGS=\
   --url https://github.com/your-org/your-repo \
   --name fc-ubuntu-26-04 \
   --labels fc-ubuntu-26-04,firecracker \
-  --image ghcr.io/pipelineorbit/firecrackerscaleset/ubuntu-26.04:latest \
+  --image ghcr.io/pipelineorbit/fc-runner-images/ubuntu-26.04:latest \
   --max-runners 2
 
 GITHUB_TOKEN=github_pat_xxxxxxxxxxxxxxxxxxxxxxxx
@@ -121,7 +121,7 @@ classic token with `manage_runners:enterprise`: GitHub Apps can't register
 enterprise runners.
 
 GitHub sets a scale set's labels when it creates it. To change `--labels` or
-`--name` later, stop the service, run `firecracker-scaleset delete` with the
+`--name` later, stop the service, run `fc-scaleset delete` with the
 same `--url`, `--name`, `--runner-group` and credentials, then start it again.
 
 The images on GHCR are public, so pulling them needs no login. For a private
@@ -132,7 +132,7 @@ echo "$REGISTRY_TOKEN" | sudo oras login ghcr.io -u your-user --password-stdin
 ```
 
 Pin an image with its digest, for example
-`--image ghcr.io/pipelineorbit/firecrackerscaleset/ubuntu-24.04@sha256:...`,
+`--image ghcr.io/pipelineorbit/fc-runner-images/ubuntu-24.04@sha256:...`,
 to decide yourself when servers move to a new build. With a tag, the service
 pulls whatever the tag points to when it starts.
 
@@ -147,11 +147,11 @@ pulls whatever the tag points to when it starts.
 - Installs `firecracker` and `jailer` from the pinned
   [Firecracker release](https://github.com/firecracker-microvm/firecracker/releases),
   after checking the release's SHA-256, into `/usr/local/bin`.
-- Turns on IPv4 forwarding (`/etc/sysctl.d/90-firecracker-scaleset.conf`).
-- Installs [network-up](network-up) and `/etc/firecracker-scaleset/network.env`.
-- Installs [firecracker-scaleset.service](firecracker-scaleset.service) and,
-  the first time, `/etc/firecracker-scaleset/env` from
-  [the example](firecracker-scaleset.env.example), unless you pass
+- Turns on IPv4 forwarding (`/etc/sysctl.d/90-fc-scaleset.conf`).
+- Installs [network-up](network-up) and `/etc/fc-scaleset/network.env`.
+- Installs [fc-scaleset.service](fc-scaleset.service) and,
+  the first time, `/etc/fc-scaleset/env` from
+  [the example](fc-scaleset.env.example), unless you pass
   `--no-service` (for CI and smoke tests).
 - Applies the network rules right away; the service applies them again at
   every start, so they survive reboots.
@@ -176,9 +176,9 @@ server's own MAC and IP. It also:
 - adds exceptions to Docker's `DOCKER-USER` chain if Docker runs on the host,
   because Docker's `FORWARD` policy would otherwise drop guest traffic
 
-The rules are in their own nftables table, `inet firecracker_scaleset`, and
+The rules are in their own nftables table, `inet fc_scaleset`, and
 don't touch other tables. Settings are in
-`/etc/firecracker-scaleset/network.env`: `UPLINK` (detected from the default
+`/etc/fc-scaleset/network.env`: `UPLINK` (detected from the default
 route when empty), `TAP_MATCH` (`fcs*`) and `GUEST_RANGE` (`172.16.0.0/12`,
 which contains every `--subnet` you use). Guests have IPv4 only.
 
@@ -189,7 +189,7 @@ closer: `--dns 185.12.64.1,185.12.64.2`.
 ## Scratch storage
 
 Each microVM gets its own copy of the prepared root file system in
-`/var/lib/firecracker-scaleset/jail`. On XFS (with reflinks, the default for
+`/var/lib/fc-scaleset/jail`. On XFS (with reflinks, the default for
 new XFS file systems) or btrfs, the copy is instant and shares blocks until
 the guest writes. On ext4, `cp --sparse=always` copies the image's data, about
 3.5 GB, and parallel copies compete for the disk.
@@ -209,11 +209,11 @@ good fit. For example, with the second drive left out of the RAID in
 `installimage`:
 
 ```sh
-sudo systemctl stop firecracker-scaleset
+sudo systemctl stop fc-scaleset
 sudo mkfs.xfs -f /dev/nvme1n1
-echo '/dev/nvme1n1 /var/lib/firecracker-scaleset xfs defaults,noatime 0 0' | sudo tee -a /etc/fstab
-sudo mount /var/lib/firecracker-scaleset
-sudo systemctl start firecracker-scaleset   # pulls the image again
+echo '/dev/nvme1n1 /var/lib/fc-scaleset xfs defaults,noatime 0 0' | sudo tee -a /etc/fstab
+sudo mount /var/lib/fc-scaleset
+sudo systemctl start fc-scaleset   # pulls the image again
 ```
 
 ## Sizing
@@ -242,10 +242,10 @@ For example, a second scale set on the Ubuntu 26.04 image, as a copy of the
 unit with its own env file:
 
 ```sh
-sudo sed 's|/etc/firecracker-scaleset/env|/etc/firecracker-scaleset/ubuntu-26.04.env|' \
-  /etc/systemd/system/firecracker-scaleset.service |
-  sudo tee /etc/systemd/system/firecracker-scaleset-ubuntu-26.04.service >/dev/null
-sudo install -m 0600 /etc/firecracker-scaleset/env /etc/firecracker-scaleset/ubuntu-26.04.env
+sudo sed 's|/etc/fc-scaleset/env|/etc/fc-scaleset/ubuntu-26.04.env|' \
+  /etc/systemd/system/fc-scaleset.service |
+  sudo tee /etc/systemd/system/fc-scaleset-ubuntu-26.04.service >/dev/null
+sudo install -m 0600 /etc/fc-scaleset/env /etc/fc-scaleset/ubuntu-26.04.env
 ```
 
 Then, in `ubuntu-26.04.env`, give it another `--name` and `--image`, and add
@@ -253,25 +253,56 @@ these lines inside `FCS_ARGS`, anywhere above its last line (which has no
 backslash):
 
 ```sh
-  --state-dir /var/lib/firecracker-scaleset-ubuntu-26.04 \
+  --state-dir /var/lib/fc-scaleset-ubuntu-26.04 \
   --tap-prefix fcsb \
   --subnet 172.17.0.0/16 \
   --jail-uid-base 20000 \
 ```
 
 and start it with
-`sudo systemctl daemon-reload && sudo systemctl enable --now firecracker-scaleset-ubuntu-26.04`.
+`sudo systemctl daemon-reload && sudo systemctl enable --now fc-scaleset-ubuntu-26.04`.
 Keep the two `--max-runners` × `--memory-mib` within the server's memory
 together.
 
 ## Troubleshooting
 
-- `journalctl -u firecracker-scaleset`: scaling decisions, job events, and a
+- `journalctl -u fc-scaleset`: scaling decisions, job events, and a
   warning with the console log's path for every microVM that ended before it
   ran a job.
-- `/var/lib/firecracker-scaleset/logs/<runner>.log`: the guest's serial
+- `/var/lib/fc-scaleset/logs/<runner>.log`: the guest's serial
   console (kernel, systemd warnings, `fc-runner`) and Firecracker's messages,
   up to 32 MiB per microVM. Logs older than 7 days are removed hourly.
-- `sudo firecracker-scaleset smoke` (with the service stopped): boots the
+- `sudo fc-scaleset smoke` (with the service stopped): boots the
   image and runs its smoke test, with the console in your terminal.
-- `sudo nft list table inet firecracker_scaleset`: the guest network rules.
+- `sudo nft list table inet fc_scaleset`: the guest network rules.
+
+## Upgrading from firecracker-scaleset
+
+The project was called `firecracker-scaleset`, with its guest images in the
+same repository. Its binary, service, paths and nftables table now use
+`fc-scaleset`, and the images moved to
+[pipelineorbit/fc-runner-images](https://github.com/pipelineorbit/fc-runner-images)
+(`ghcr.io/pipelineorbit/fc-runner-images/ubuntu-<version>`); the old image
+packages no longer get updates. The scale set on GitHub is unaffected: the
+new service finds it by `--name`, as before.
+
+On a server set up with the old name, stop and remove the old service, and
+move its settings and state to the new paths:
+
+```sh
+sudo systemctl disable --now firecracker-scaleset
+sudo nft delete table inet firecracker_scaleset
+sudo rm -rf /etc/systemd/system/firecracker-scaleset.service /etc/sysctl.d/90-firecracker-scaleset.conf \
+  /usr/local/libexec/firecracker-scaleset /usr/local/bin/firecracker-scaleset
+sudo mv /etc/firecracker-scaleset /etc/fc-scaleset
+sudo mv /var/lib/firecracker-scaleset /var/lib/fc-scaleset
+sudo sed -i -e 's|/firecracker-scaleset|/fc-scaleset|g' \
+  -e 's|ghcr.io/pipelineorbit/firecrackerscaleset/|ghcr.io/pipelineorbit/fc-runner-images/|g' \
+  /etc/fc-scaleset/env /etc/fc-scaleset/network.env
+```
+
+If `/var/lib/firecracker-scaleset` is a mount point (see
+[Scratch storage](#scratch-storage)), change its line in `/etc/fstab` and
+mount it at `/var/lib/fc-scaleset` instead of moving it. Then, from a clone of
+this repository, run `sudo host/setup.sh`, install the `fc-scaleset` binary
+and run `sudo systemctl enable --now fc-scaleset`.
