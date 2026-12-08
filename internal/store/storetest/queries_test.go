@@ -938,3 +938,50 @@ func TestRunnerDiagnosticsComeOnlyFromItsServer(t *testing.T) {
 	assert.Equal(t, "boot failed", r.Error)
 	assert.Equal(t, "later tail", r.ConsoleTail)
 }
+
+func TestStopOverrunRunnerKeepsTheEndReason(t *testing.T) {
+	f := newFixture(t)
+	f.addServer("s1")
+	f.addRunner("fc-1", 1)
+	f.place("fc-1", "s1")
+	stop := func() int64 {
+		return f.rows(func(q *db.Queries, rev int64) (int64, error) {
+			return q.StopOverrunRunner(f.ctx, db.StopOverrunRunnerParams{Revision: rev, Name: "fc-1"})
+		})
+	}
+	assert.Equal(t, int64(0), stop(), "only a stopping runner")
+	f.rows(func(q *db.Queries, rev int64) (int64, error) {
+		return q.CompleteRunner(f.ctx, db.CompleteRunnerParams{StopAt: f.ms(), Now: f.ms(), Revision: rev, Name: "fc-1"})
+	})
+	assert.Equal(t, int64(1), stop())
+	r := f.runner("fc-1")
+	assert.Equal(t, "stopped", r.Desired)
+	assert.Equal(t, "completed", r.EndReason)
+	assert.Equal(t, int64(0), stop(), "once")
+}
+
+func TestRecordRegistrationOnlyFillsAnUnknownOne(t *testing.T) {
+	f := newFixture(t)
+	f.addServer("s1")
+	f.addRunner("fc-1", 1)
+	f.register("fc-1", "s1")
+	record := func() int64 {
+		var n int64
+		f.write(func(q *db.Queries) error {
+			var err error
+			n, err = q.RecordRegistration(f.ctx, db.RecordRegistrationParams{GitHubRunnerID: 77, Name: "fc-1"})
+			return err
+		})
+		return n
+	}
+	assert.Equal(t, int64(0), record(), "no registration requested yet")
+	f.write(func(q *db.Queries) error {
+		_, err := q.MarkRegistrationRequested(f.ctx, db.MarkRegistrationRequestedParams{NextLookupAt: f.ms(), Name: "fc-1"})
+		return err
+	})
+	assert.Equal(t, int64(1), record())
+	r := f.runner("fc-1")
+	assert.Equal(t, "registered", r.Registration)
+	assert.Equal(t, int64(77), r.GitHubRunnerID)
+	assert.Nil(t, r.NextLookupAt)
+}

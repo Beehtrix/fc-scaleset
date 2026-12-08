@@ -89,6 +89,12 @@ SET phase = 'stopping', desired = 'stopped', end_reason = sqlc.arg(end_reason), 
     stopping_at = CAST(sqlc.arg(now) AS INTEGER), revision = sqlc.arg(revision)
 WHERE name = sqlc.arg(name) AND phase IN ('starting', 'idle', 'busy');
 
+-- name: StopOverrunRunner :execrows
+-- A runner whose job completed, still running well past its stop time: its
+-- agent stops it now. Its end reason stays.
+UPDATE runners SET desired = 'stopped', revision = sqlc.arg(revision)
+WHERE name = sqlc.arg(name) AND phase = 'stopping' AND desired = 'running' AND vm_gone_at IS NULL;
+
 -- name: StopUnbusyRunner :execrows
 -- After GitHub removed its registration: only a runner that hasn't been
 -- given a job can be ended this way.
@@ -116,6 +122,12 @@ WHERE name = sqlc.arg(name) AND phase = 'pending';
 -- The agent reported the microVM gone, or its server was lost: its room is free.
 UPDATE runners SET vm_gone_at = CAST(sqlc.arg(now) AS INTEGER)
 WHERE name = sqlc.arg(name) AND vm_gone_at IS NULL AND phase IN ('registering', 'starting', 'idle', 'busy', 'stopping');
+
+-- name: RecordRegistration :execrows
+-- A lookup found an unknown registration: its ID is kept, so removing it
+-- needn't wait on another lookup.
+UPDATE runners SET registration = 'registered', github_runner_id = sqlc.arg(github_runner_id), next_lookup_at = NULL
+WHERE name = sqlc.arg(name) AND registration = 'unknown';
 
 -- name: MarkRegistrationRemoved :execrows
 -- GitHub removed the registration, or says there's none by that name.

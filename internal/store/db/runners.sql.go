@@ -760,6 +760,26 @@ func (q *Queries) PendingRunners(ctx context.Context) ([]Runner, error) {
 	return items, nil
 }
 
+const recordRegistration = `-- name: RecordRegistration :execrows
+UPDATE runners SET registration = 'registered', github_runner_id = ?1, next_lookup_at = NULL
+WHERE name = ?2 AND registration = 'unknown'
+`
+
+type RecordRegistrationParams struct {
+	GitHubRunnerID int64
+	Name           string
+}
+
+// A lookup found an unknown registration: its ID is kept, so removing it
+// needn't wait on another lookup.
+func (q *Queries) RecordRegistration(ctx context.Context, arg RecordRegistrationParams) (int64, error) {
+	result, err := q.exec(ctx, q.recordRegistrationStmt, recordRegistration, arg.GitHubRunnerID, arg.Name)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const scheduleLookup = `-- name: ScheduleLookup :exec
 UPDATE runners SET next_lookup_at = ?1, lookups = lookups + 1 WHERE name = ?2
 `
@@ -910,6 +930,26 @@ type SettleExitParams struct {
 // terminated meanwhile, and keeps its phase and times.
 func (q *Queries) SettleExit(ctx context.Context, arg SettleExitParams) (int64, error) {
 	result, err := q.exec(ctx, q.settleExitStmt, settleExit, arg.Name, arg.Since)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const stopOverrunRunner = `-- name: StopOverrunRunner :execrows
+UPDATE runners SET desired = 'stopped', revision = ?1
+WHERE name = ?2 AND phase = 'stopping' AND desired = 'running' AND vm_gone_at IS NULL
+`
+
+type StopOverrunRunnerParams struct {
+	Revision int64
+	Name     string
+}
+
+// A runner whose job completed, still running well past its stop time: its
+// agent stops it now. Its end reason stays.
+func (q *Queries) StopOverrunRunner(ctx context.Context, arg StopOverrunRunnerParams) (int64, error) {
+	result, err := q.exec(ctx, q.stopOverrunRunnerStmt, stopOverrunRunner, arg.Revision, arg.Name)
 	if err != nil {
 		return 0, err
 	}
