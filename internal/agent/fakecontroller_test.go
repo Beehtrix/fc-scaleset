@@ -154,6 +154,12 @@ func (f *fakeController) connect(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.connects++
+	if f.emptyAnswers > 0 {
+		f.emptyAnswers--
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("null"))
+		return
+	}
 	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	var s *fakeServer
 	for _, srv := range f.servers {

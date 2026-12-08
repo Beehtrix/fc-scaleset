@@ -95,6 +95,7 @@ func TestConfigErrors(t *testing.T) {
 		"network: {allow: ['10.0.0.1:x']}":       "optional port",
 		"network: {allow: [example.com]}":        "optional port",
 		"jailUIDBase: 50000":                     "jailUIDBase",
+		"jailUIDBase: 9223372036854775807":       "jailUIDBase",
 		"reserved: {memoryMiB: -1}":              "negative",
 		"cpuOvercommit: 0":                       "cpuOvercommit",
 		"diskOvercommit: .nan":                   "diskOvercommit",

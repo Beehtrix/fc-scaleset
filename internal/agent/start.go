@@ -157,6 +157,10 @@ func (a *Agent) Connect(ctx context.Context, id *Identity) (*Session, error) {
 	// A retry reuses the run, so it's the same connect to the controller.
 	err = a.retry(ctx, "connect", func() error {
 		resp, controller, err = client.Connect(ctx, agentapi.ConnectRequest{AgentVersion: a.version})
+		if err == nil && (resp.Server == "" || controller == "") {
+			// Not the controller's answer: a proxy's, say.
+			return errors.New("the answer to connect had no server name or controller instance")
+		}
 		return err
 	}, unfixable)
 	if err != nil {

@@ -120,6 +120,20 @@ func TestJoinRetriesAnAnswerWithoutAServerID(t *testing.T) {
 	assert.Equal(t, []time.Duration{time.Second}, a.sleeps)
 }
 
+func TestConnectRetriesAnEmptyAnswer(t *testing.T) {
+	f := newFakeController(t)
+	a := newTestAgent(t, f, "a1")
+	a.writeJoinToken(t, f.newJoinToken(1, nil))
+	id, err := a.Join(context.Background())
+	require.NoError(t, err)
+	f.emptyAnswers = 1
+	s, err := a.Connect(context.Background(), id)
+	require.NoError(t, err)
+	assert.Equal(t, "c1", s.Controller)
+	assert.Equal(t, int64(1), s.Run.Number, "the retry is the same run")
+	assert.Equal(t, []time.Duration{time.Second}, a.sleeps)
+}
+
 func TestConnectStopsAtTheWrongCertificate(t *testing.T) {
 	f := newFakeController(t)
 	a := newTestAgent(t, f, "a1")

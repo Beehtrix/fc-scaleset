@@ -191,7 +191,9 @@ func (c *Config) Validate() error {
 		add(err)
 		_, err = c.Allow()
 		add(err)
-		if c.JailUIDBase < 1000 || c.JailUIDBase+network.Capacity(subnet) > maxJailUID {
+		// Compared with what's left of the range, so a huge base can't
+		// overflow the sum.
+		if c.JailUIDBase < 1000 || c.JailUIDBase > maxJailUID-network.Capacity(subnet) {
 			add(fmt.Errorf("jailUIDBase %d, plus one UID for each of the subnet's %d microVMs, must stay between 1000 and %d", c.JailUIDBase, network.Capacity(subnet), maxJailUID))
 		}
 	}
