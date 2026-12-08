@@ -4,7 +4,7 @@ export const meta = {
   width: 1280,
   height: 780,
   title: 'What an agent does',
-  description: 'On start, the agent checks the host, locks its state directory, cleans up after an earlier run, sets up the network rules, joins the controller the first time, connects as a new run, and starts its loops: a long poll watching its assignments, a reconcile loop that takes or refuses, boots and stops microVMs and clears their metadata once fc-runner has read it, an image loop that installs the pinned Firecracker release and pulls images, a status report every 10 seconds, host checks every 30 seconds and log pruning every hour. Each microVM has a jail, a copy of the root file system, a tap device, its own UID and the JIT config in MMDS.',
+  description: 'On start, the agent checks the host, locks its state directory, cleans up after an earlier run, sets up the network rules, joins the controller the first time, connects as a new run, and starts its loops: a long poll watching its assignments, a reconcile loop that takes or refuses, boots and stops microVMs and enforces stop times, an image loop that installs the pinned Firecracker release and pulls images, a status report every 10 seconds, host checks every 30 seconds and log pruning every hour. Each microVM has a jail, a copy of the root file system, a tap device, its own UID and the JIT config in MMDS, which the agent clears when the console says the runner is listening.',
 };
 
 const steps = [
@@ -48,7 +48,7 @@ export default function (d) {
   };
   const watch = loop(430, 158, 'watch', 'long poll: what changed since N', 'always', 'blue', 'lw');
   const report = loop(718, 158, 'report', 'full state, renews the lease', '10 s', 'blue', 'lr');
-  const rec = loop(430, 284, 'reconcile', 'take or refuse, boot, clear\nMMDS, spot "listening", stop', '5 s', 'green', 'lc');
+  const rec = loop(430, 284, 'reconcile', 'take or refuse, boot, stop,\nenforce stop times', '5 s', 'green', 'lc');
   const imgs = loop(718, 284, 'images', 'Firecracker release, pull, prune', '5 min', 'orange', 'li');
   loop(430, 410, 'host', 'checks, network rules, usage', '30 s', 'white', 'lh');
   loop(718, 410, 'logs', 'delete console logs after 7 days', '1 h', 'white', 'll');
@@ -64,8 +64,8 @@ export default function (d) {
     d.text(x + 50, 637, `uid ${10000 + i}`, { size: 14, fill: muted });
   }
   d.text(720, 690, 'each in its own jail, with a copy of the root file system,', { size: 15, fill: muted });
-  d.text(720, 712, 'the JIT config in MMDS until fc-runner has read it, and its', { size: 15, fill: muted });
-  d.text(720, 734, 'console read for fc-runner\'s "config read" and "listening"', { size: 15, fill: muted });
+  d.text(720, 712, 'the JIT config in MMDS until its runner is listening, and its', { size: 15, fill: muted });
+  d.text(720, 734, 'console read for fc-runner\'s "listening" line', { size: 15, fill: muted });
   d.arrow(rec, { x: 490, y: 568 }, { fromSide: 'left', fromT: 0.8, gap: 0, via: [{ x: 412, y: 361 }, { x: 412, y: 532 }, { x: 490, y: 532 }], label: 'boot, stop', labelAt: 0.82, labelDy: -12 });
 
   // Outside the server.

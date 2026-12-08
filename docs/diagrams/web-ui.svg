@@ -99,22 +99,22 @@
 <text font-size="15" text-anchor="start" dominant-baseline="central" fill="#5c636a"><tspan x="450" y="640">state</tspan></text>
 <text font-size="15" text-anchor="start" dominant-baseline="central" fill="#5c636a"><tspan x="600" y="640">busy / idle / pending</tspan></text>
 <text font-size="15" text-anchor="start" dominant-baseline="central" fill="#5c636a"><tspan x="830" y="640">image</tspan></text>
-<text font-size="15" text-anchor="start" dominant-baseline="central" fill="#5c636a"><tspan x="1010" y="640">breaker</tspan></text>
+<text font-size="15" text-anchor="start" dominant-baseline="central" fill="#5c636a"><tspan x="1010" y="640">breakers open</tspan></text>
 <path d="M252 654 C488.8 651.8, 725.7 652.3, 1217.2 654.6 M251.9 654.3 C561.4 651.1, 870.2 650.9, 1217.9 654.3" stroke="#1e1e1e" stroke-width="1" fill="none"/>
 <text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="258" y="676">firecracker</tspan></text>
 <text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="450" y="676">listening</tspan></text>
 <text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="600" y="676">30 / 4 / 0</tspan></text>
 <text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="830" y="676">ubuntu-24.04@3b1f</tspan></text>
-<text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="1010" y="676">closed</tspan></text>
+<text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="1010" y="676">none</tspan></text>
 <text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="258" y="706">fc-ubuntu-26-04</tspan></text>
 <text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="450" y="706">listening</tspan></text>
 <text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="600" y="706">6 / 2 / 0</tspan></text>
 <text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="830" y="706">ubuntu-26.04@9c0e</tspan></text>
-<text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="1010" y="706">closed</tspan></text>
+<text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="1010" y="706">none</tspan></text>
 <text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="258" y="736">big-builds</tspan></text>
 <text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="450" y="736">listening</tspan></text>
 <text font-size="16" text-anchor="start" dominant-baseline="central" fill="#e8590c"><tspan x="600" y="736">2 / 0 / 3</tspan></text>
 <text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="830" y="736">ubuntu-24.04@3b1f</tspan></text>
-<text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="1010" y="736">closed</tspan></text>
+<text font-size="16" text-anchor="start" dominant-baseline="central" fill="#1e1e1e"><tspan x="1010" y="736">none</tspan></text>
 </g>
 </svg>

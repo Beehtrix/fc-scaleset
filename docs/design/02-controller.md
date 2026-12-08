@@ -47,7 +47,7 @@ web:                          # optional: leave it out to turn the UI, JSON API 
   certFile: ""                # required unless listen is a loopback address
   keyFile: ""
 
-stateDir: /var/lib/fc-scaleset-controller      # SQLite database, CA, lock
+stateDir: /var/lib/fc-scaleset-controller      # SQLite database (the CA is in it), lock, backups
 
 firecracker:
   version: 1.18.0             # agents install this release and boot new microVMs with it
@@ -149,8 +149,8 @@ step in the scale set's status, which the UI shows. A scale set that's
 draining after it left the config rebuilds its client from the identity kept
 in its row, with the credentials of the `github` entry it names.
 
-**The listener's `Scale`** stays quick and touches only the database, so a
-message is acknowledged as soon as it's recorded:
+**The listener's `Scale`** stays quick: it acquires the jobs it's offered and
+records the messages, so a message is acknowledged as soon as it's recorded:
 
 1. Acquire every `JobAvailable`, as today.
 2. In one transaction: record the job messages in `jobs`. Move the runner of
@@ -177,11 +177,15 @@ the rest:
    otherwise against the scale set on that server.
 2. Settle ends: a runner whose microVM exited before any job message arrived
    for it counts as a failure of the scale set on that server as soon as the
-   exit is reported, so a broken image backs off after three, as today. Its
-   end is settled 30 seconds later: a short job's late `JobStarted` or
-   `JobCompleted` makes it `completed`, takes the failure back and closes a
-   breaker that failure opened, as today's scaler allows for. Otherwise it
-   ends as `early-exit`, which is what the metrics count.
+   exit is reported, so a broken image backs off after three, as today. A
+   `JobStarted` or `JobCompleted` for it within 10 minutes, the time today's
+   scaler allows, makes it `completed` and takes the failure back: the exit
+   counts as a success instead, and a breaker that failure opened closes,
+   unless a failure since has kept it open. A short job's messages can come
+   after its guest rebooted, and every message comes late while the listener
+   restarts. Otherwise it ends as `early-exit`, which is what the metrics
+   count. Settling only changes its end reason and the breakers: the runner
+   moves on to `terminated` meanwhile, and holds no room.
 3. Scale: the desired count is `min(maxRunners, minRunners + assigned jobs)`,
    as today, and active runners are those `pending` to `busy`. Below it, add
    `pending` runners, but only while the listener holds a session and has
@@ -203,20 +207,22 @@ the rest:
    instead of published.
 5. Remove, on GitHub: every runner the controller wants to end while its
    microVM may be running (`starting` or `idle`) goes through GitHub first.
-   That's runners picked for scale-down, on a draining or lost server, or of
-   a removed scale set. The worker removes the registration, and only once
-   GitHub has removed it (or says it's gone already) moves the runner to
-   `stopping`, as today's scale-down does. GitHub refuses to remove a runner
+   That's runners picked for scale-down, on a draining or lost server, of a
+   removed scale set, or kept past their stop time by their agent. The worker
+   removes the registration, and only once GitHub has removed it (or says
+   it's gone already) moves the runner to `stopping`, as today's scale-down
+   does. GitHub refuses to remove a runner
    that was just given a job: that runner stays, becomes `busy` when
    `JobStarted` arrives, and finishes its job.
 6. Clean up, on GitHub: for runners that are `stopping` with their microVM
    gone, remove the registration if there is one, then mark them
    `terminated`. An `unknown` registration is looked up by name now and after
    1 and 10 minutes, since a request that timed out may still complete on
-   GitHub. After that the runner is terminated, and its row keeps being looked
-   up every hour for a day, while the scale set's credentials are configured;
-   [GitHub removes an ephemeral runner that hasn't connected for a day](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/remove-runners),
-   and these never connect. Those hourly lookups don't hold anything up.
+   GitHub, and removed if it's there. After that the runner is terminated
+   anyway: nobody has its JIT config, so a registration that appears later
+   never connects, and
+   [GitHub removes a JIT runner that never runs a job](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/remove-runners)
+   by itself. The lookups don't hold anything up.
    For busy runners on a lost server, the worker asks GitHub every 15 minutes
    whether the runner still exists, and terminates it if not, so a runner
    can't stay busy forever, even with `maxRunnerLifetime: 0`.
@@ -231,10 +237,13 @@ them in all; what's left waits for the next pass, so the bookkeeping steps run
 at least every 45 seconds however slow GitHub is.
 
 Errors don't stop the controller. A failed GitHub call is retried on the next
-pass. If the listener fails (network, authentication, a `409` because the last
-controller's session hasn't expired), the worker records the error, waits
-(30 seconds, doubling to 10 minutes) and starts it again. Other scale sets
-aren't affected.
+pass. The scaleset client already retries a call a few times when the network,
+a `5xx` or a rate limit gets in the way, so a blip doesn't stop the listener.
+If the listener fails anyway (an outage, authentication, a `409` because the
+last controller's session hasn't expired), the worker records the error, waits
+(30 seconds, doubling to 10 minutes) and starts it again. The wait goes back
+to 30 seconds once a listener has run for 10 minutes. Other scale sets aren't
+affected.
 
 `ctl scaleset pause` closes the message session, so GitHub stops sending
 jobs; existing runners finish. `resume` opens it again.
@@ -251,7 +260,7 @@ jobs; existing runners finish. `resume` opens it again.
 | `idle` | The runner is listening for jobs | yes | yes |
 | `busy` | Running a job | yes | yes |
 | `stopping` | Done or being removed; its microVM or its registration may still exist | no | until its microVM is gone |
-| `terminated` | MicroVM gone, or given up on with a lost server, and no registration left on GitHub | no | no |
+| `terminated` | MicroVM gone, or given up on with a lost server, and no registration left on GitHub that could run a job | no | no |
 
 `idle` means more than a running microVM: the guest's `fc-runner` prints a
 line on the serial console once the runner is listening for jobs, and the
@@ -267,11 +276,11 @@ Every change names the phases a runner may come from:
 | `starting` | `registering` | GitHub returned a JIT config. |
 | `idle` | `starting` | The agent reports the runner listening. |
 | `busy` | `starting`, `idle` | GitHub sends `JobStarted`. |
-| `stopping` | `starting`, `idle`, `busy` | GitHub sends `JobCompleted`; the agent reports the microVM exited, failed or refused; the agent restarted; an operator stops it. |
-| `stopping` | `starting`, `idle` | GitHub removed the registration first: scale-down, the boot timeout, a draining or lost server, a removed scale set. |
+| `stopping` | `starting`, `idle`, `busy` | GitHub sends `JobCompleted`; the agent reports the microVM exited, failed or refused; the agent restarted; an operator stops it; a busy runner is still reported running 5 minutes after its stop time. |
+| `stopping` | `starting`, `idle` | GitHub removed the registration first: scale-down, the boot timeout, a draining or lost server, a removed scale set, an idle runner kept past its stop time. |
 | `stopping` | `registering` | The JIT config request failed; the server was lost; the controller restarted mid-request. |
 | `terminated` | `pending` | Cancelled: fewer runners wanted, nothing to clean up. |
-| `terminated` | `stopping` | Its microVM is gone and no registration is left. |
+| `terminated` | `stopping` | Its microVM is gone and no registration of it can run a job. |
 
 Rules:
 
@@ -281,13 +290,15 @@ Rules:
   a repeat: re-read it and decide again. This replaces the scaler's mutexes.
 - **Ending a runner that may be running goes through GitHub first**, as in
   step 5 above. The controller never ends a busy runner itself: busy runners
-  end with their job, at their stop time, or when an operator stops them.
+  end with their job, at their stop time (enforced by their agent, and by the
+  controller 5 minutes later if the agent doesn't), or when an operator stops
+  them.
 - **A registration is never forgotten.** The runner's row is written before
-  its registration is requested, and is only deleted once the registration is
-  gone. Its `registration` column is `none`, `unknown` (requested, answer not
-  recorded), `registered` or `removed`. After a crash or a timeout, `unknown`
-  registrations are looked up by name, more than once, and removed. This
-  replaces the runner journal.
+  its registration is requested, and is only deleted once no registration of
+  it can run a job. Its `registration` column is `none`, `unknown` (requested,
+  answer not recorded), `registered` or `removed`. After a crash or a timeout,
+  `unknown` registrations are looked up by name, now and after 1 and 10
+  minutes, and removed (step 6). This replaces the runner journal.
 - **Names are long enough not to collide.** A runner is `fc-` and 16 random
   hex digits (64 bits). Today's 8 digits are enough among a few live runners,
   but the controller keeps 30 days of runners across every scale set, where
@@ -315,14 +326,16 @@ Three in a row open a breaker on what they count against:
 
 - A **server's** breaker: no runners are placed on it.
 - A **scale set's breaker on a server**: that scale set isn't placed on that
-  server. When a scale set's breakers are open on two servers, or on the only
-  server it can use, its **own** breaker opens too, and it isn't placed
-  anywhere.
+  server. While a scale set's breakers are open on two servers, or on the
+  only server it can use, it isn't placed on any other server either. That
+  hold isn't a breaker of its own, with a timer: it lasts as long as those
+  breakers are open, and lifts as soon as fewer are.
 
 So a broken image stops its scale set, a broken server stops itself, and a
 server whose guests can't reach GitHub doesn't stop a scale set that works
 everywhere else. A breaker stays open for 30 seconds, doubling each time to
-10 minutes, then lets one runner through. A runner placed after the breaker
+10 minutes, then lets one runner through, on its own server, even while its
+scale set is held everywhere else. A runner placed after the breaker
 opened that gets to `listening` closes it, which shows that the server boots
 microVMs and that the image's runner connects; it doesn't need a job, so a
 warm runner nobody uses closes it too. Runners placed before the breaker
@@ -396,8 +409,8 @@ placing, and `pack` the one with the least. Ties go to the server with fewer
 runners, then by name. The scheduler moves the runner to `registering` on that
 server and wakes its scale set's worker. It keeps at most 5 of a scale set's
 runners in `registering` at once, so a slow GitHub can't hold room on many
-servers, and it skips scale sets that are paused, draining, or without a
-live listener.
+servers, and it skips scale sets that are paused, draining, held by their
+breakers (apart from each breaker's one runner), or without a live listener.
 
 A runner that fits nowhere stays `pending` with the reason ("no ready server
 with 16 GiB free", "image not ready on any server with label pool=large"),
@@ -438,8 +451,9 @@ runner. The fleet compares that with the runners it placed there:
 | running, and the runner is listening | `starting` | `idle` |
 | failed to start | `starting` | `stopping` (`boot-failed`), counted against the server |
 | refused | `starting` | `stopping` (`refused`), its room free at once. The server is held until its next report, and a new runner replaces this one. |
-| exited | `starting` or `idle` | `stopping`, and a failure of the scale set on that server, which a late job message can take back within 30 seconds ([Scale set workers](#scale-set-workers)). A full report can skip `running`, so `starting` is handled too. |
+| exited | `starting` or `idle` | `stopping`, and a failure of the scale set on that server, which a late job message can take back within 10 minutes ([Scale set workers](#scale-set-workers)). A full report can skip `running`, so `starting` is handled too. |
 | exited | `busy` or `stopping` | `stopping`; the worker removes the registration if GitHub hasn't |
+| running, 5 minutes after the runner's stop time | `idle`, `busy` or `stopping` | Counted against the server, once: its agent should have stopped it. An `idle` or `busy` runner moves to `stopping` (`lifetime`), through GitHub first if it's `idle`. The room stays held until a report shows the microVM gone. |
 | nothing, though the agent has seen the runner | `starting` to `stopping` | gone, as if it exited; see below |
 
 "Has seen" means the report was written after the agent applied a full list
@@ -488,8 +502,7 @@ Servers need them too for a private image, since they pull it.
 
 A new digest is a rollout: the controller records an event, and the
 assignments of every server that can run the scale set list the new digest.
-Agents pull it, after a random delay of up to a minute so a fleet doesn't hit
-the registry at once, and prepare it at the scale set's disk size.
+Agents pull it and prepare it at the scale set's disk size.
 
 Until a server has the current digest ready, its assignments also list the
 newest earlier digest that server has ready, and the scheduler places the
@@ -516,7 +529,7 @@ that user.
 | Command | Does |
 |---|---|
 | `ctl status` | Health, servers, scale sets and problems on one screen. |
-| `ctl join-token create [--ttl 24h] [--uses 1] [--labels k=v,...] [--dedicated k,...]` | A token for new agents; the servers that join with it get its labels ([Agent protocol](04-agent-protocol.md#joining)). |
+| `ctl join-token create [--ttl 1h] [--uses 1] [--labels k=v,...] [--dedicated k,...]` | A token for new agents; the servers that join with it get its labels ([Agent protocol](04-agent-protocol.md#joining)). |
 | `ctl join-token list`, `ctl join-token delete <id>` | |
 | `ctl servers`, `ctl server cordon/uncordon/drain/label/delete` | See [Servers](#servers). |
 | `ctl scalesets`, `ctl scaleset pause/resume <name>` | |
@@ -529,6 +542,31 @@ that user.
 `hash-password`, `migrate status`, and `backup <file>` and
 `restore <file>` ([Storage](05-storage.md#backups-restores-and-losing-the-database)).
 
+## Installing and upgrading
+
+`host/install.sh controller` sets up the controller on a machine of its own:
+
+1. Create the controller's system user, its state directory and
+   `/etc/fc-scaleset`.
+2. Install the binary, a `controller.yaml` to fill in, and
+   `fc-scaleset-controller.service` with the hardening in
+   [Security](08-security.md#what-each-part-could-give-away).
+3. Install a timer that runs `controller backup` every day into
+   `<stateDir>/backups`, keeping the last 7. Copy them off the machine too:
+   after a lost disk they're the only way back, and they hold the CA key
+   ([Storage](05-storage.md#backups-restores-and-losing-the-database)).
+
+`host/install.sh one-server` does the same and installs an agent on the same
+machine ([Agent](03-agent.md#installing-an-agent)), joined to
+`https://127.0.0.1:8443` with a token it makes over the admin socket. One
+server takes one command, and there's no token to copy.
+
+To upgrade, install the new controller first. It backs up its database before
+it migrates ([Storage](05-storage.md#migrations)). Then upgrade the agents a
+few servers at a time, draining each first
+([Agent](03-agent.md#restarts-and-shutdown)), and raise `firecracker.version`
+once every agent knows that release.
+
 ## Timings
 
 | What | Default |
@@ -540,15 +578,17 @@ that user.
 | Scale set reconcile | every 15 s, and on wake-ups |
 | Scheduler | every 5 s, and on wake-ups |
 | Boot timeout (`starting`, until the runner listens) | 5 min |
-| Settling whether an exit was early | 30 s after it; it counts toward breakers at once |
+| Settling whether an exit was early | 10 min after it, as today; it counts toward breakers at once |
 | Time to exit after a job completes | 30 s, as today |
 | Ctrl+Alt+Del before a kill | 10 s, as today |
+| A runner still running past its stop time | ended 5 min later, against its server |
 | Breakers | 3 failures in a row; 30 s doubling to 10 min; 10 min of probation after closing |
 | After a refusal | the server waits for its next report; 3 in a row open its breaker |
+| Restarting a failed listener | 30 s doubling to 10 min; back to 30 s after 10 min of running |
 | A GitHub call other than the long poll, retries included | 30 s; at most 30 s of calls per pass |
 | Runners `registering` per scale set | 5 at most |
 | Runners `registering` or `starting` per server | fewer than twice its launches |
 | A JIT config in the cache | until its runner leaves `starting`, 10 min at most |
 | Busy runners on a lost server, checked on GitHub | every 15 min |
 | Re-resolving image tags | 1 h |
-| Pulling a new digest | after a random delay of up to 1 min |
+| Join tokens | 1 use and 1 h, unless given more |

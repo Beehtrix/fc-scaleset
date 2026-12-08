@@ -4,7 +4,7 @@ export const meta = {
   width: 1280,
   height: 640,
   title: 'Server states',
-  description: 'A server that joins and passes its checks is ready. With no report for 40 seconds, or a failing check, it is not ready: nothing new is placed on it. After 5 more minutes it is lost: its starting and idle runners are removed from GitHub first and replaced, and busy ones are left to GitHub. Reports bring it back to ready; a newer run means its microVMs are gone. Cordon, drain and breakers only stop new runners. Deleting a server revokes its token.',
+  description: 'A server that joins and passes its checks is ready. With no report for 40 seconds, or a failing check, it is not ready: nothing new is placed on it. After 5 more minutes it is lost: its starting and idle runners are removed from GitHub first and replaced, and busy ones are left to GitHub. Reports bring it back to ready; a newer run means its microVMs are gone. Cordon, drain and breakers stop new runners, and drain also removes idle ones; none of them changes the state. Deleting a server revokes its token.',
 };
 
 export default function (d) {
@@ -28,7 +28,7 @@ export default function (d) {
   effect(505, 'Nothing new is placed here.\nIts runners are left alone: a\nblip shouldn\'t cost jobs.', 'yellow');
   effect(875, 'Starting and idle runners are\nremoved from GitHub first, then\nreplaced elsewhere. Busy ones\nare left to GitHub to finish.', 'red');
 
-  d.box({ x: 135, y: 520, w: 520, h: 90, color: 'white', radius: 12, label: 'cordon, drain (you) and breakers (automatic)', sub: 'only stop new runners; the state above doesn\'t change', size: 17 });
+  d.box({ x: 135, y: 520, w: 520, h: 90, color: 'white', radius: 12, label: 'cordon, drain (you) and breakers (automatic)', sub: 'stop new runners (drain also removes idle ones);\nthe state above doesn\'t change', size: 17 });
   d.box({ x: 700, y: 520, w: 475, h: 90, color: 'gray', radius: 12, label: 'ctl server delete', sub: 'revokes its token: the agent gets 401, stops its\nmicroVMs and exits until it joins again', size: 17 });
   d.text(640, 120, 'After a controller restart, every server starts not ready with a full 40 s to report.', { size: 16, fill: colors.blue.accent });
 }

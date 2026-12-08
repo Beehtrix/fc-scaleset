@@ -60,7 +60,7 @@ The single process works well on one server, but it doesn't grow:
 | **Controller** (`fc-scaleset controller`) | One per installation, as an unprivileged user, anywhere that GitHub and the servers can reach | Reads the config file. Runs one goroutine per scale set that talks to GitHub. Decides which server boots each runner. Serves the agent API, the web UI and `/metrics`. Keeps state in the database. |
 | **Agent** (`fc-scaleset agent`) | One per server, as root, needs KVM | Checks and sets up the host (Firecracker, network rules), pulls guest images, boots and stops microVMs as the controller asks, and reports what it has. Never talks to GitHub. |
 | **Database** | A SQLite file on the controller's disk | Servers, scale sets, runners, jobs, events and metric samples. |
-| **Guest image** | In each microVM | The [boot contract](https://github.com/pipelineorbit/fc-runner-images#boot-contract) of fc-runner-images, including two console lines the agent reads: `fc-runner: config read`, after which, with `waitForClear`, it waits for the host to clear the metadata, and `fc-runner: listening` once the runner is listening for jobs. |
+| **Guest image** | In each microVM | The [boot contract](https://github.com/pipelineorbit/fc-runner-images#boot-contract) of fc-runner-images, including the console line the agent reads, `fc-runner: listening`, once the runner is listening for jobs. |
 | **Web UI** | In the controller, on its own listener | Optional. Shows state; it doesn't change configuration. |
 | **`fc-scaleset ctl`** | On the controller's host | Operator commands over a local socket: join tokens, cordon and drain servers, pause scale sets. |
 
@@ -96,12 +96,13 @@ Terms used throughout:
 5. The agent receives the runner with its JIT config, and boots a microVM the
    way fc-scaleset does today: a jail, a copy of the root file system, a tap
    device, and the JIT config in the metadata service (MMDS). The guest's
-   `fc-runner` reads the config and says so on the console, and the agent
-   clears the metadata before `fc-runner` starts the runner.
+   `fc-runner` reads the config, blocks the metadata address for jobs, and
+   starts the runner.
 6. Inside the microVM, the runner connects to GitHub. Once it's listening for
-   jobs, `fc-runner` prints another line, and the agent reports the runner
-   listening: it's `idle`. GitHub gives it one of the scale set's jobs, not
-   necessarily the one that set this off (see below).
+   jobs, `fc-runner` says so on the console, and the agent clears the
+   metadata and reports the runner listening: it's `idle`. GitHub gives it
+   one of the scale set's jobs, not necessarily the one that set this off
+   (see below).
 7. GitHub sends `JobStarted`, and the runner is `busy`.
 8. GitHub sends `JobCompleted`. The runner is `stopping` and no longer counts
    toward the desired number. The guest reboots, Firecracker exits, the agent
@@ -135,11 +136,11 @@ same way.
 
 | Decision | Choice | Why |
 |---|---|---|
-| Where scale sets are defined | A YAML file the controller reads, with paths to secrets rather than secrets | The UI is optional, so it can't be the only way in. A file can be reviewed and versioned, and nothing secret has to go in the database. |
+| Where scale sets are defined | A YAML file the controller reads, with paths to secrets rather than secrets | The UI is optional, so it can't be the only way in. A file can be reviewed and versioned, and no GitHub credential has to go in the database. |
 | How agents get work | List and watch, like Kubernetes, carried over long-poll HTTP requests with a revision cursor | Every request is short and independent, works through any proxy, and can't leave a half-open stream. It's also the pattern the controller already uses with GitHub's message API. See [Agent protocol](04-agent-protocol.md). |
 | How agents report | The full state of the server every 10 seconds, and at once when something changes, numbered | A lost or repeated report doesn't matter: the next one carries everything, and one that arrives late is ignored. |
 | Who talks to GitHub | Only the controller | GitHub credentials stay on one machine. A server can't register runners. |
-| JIT configs | Kept in memory: the controller's until the runner leaves `starting`, the agent's, and the microVM's MMDS until `fc-runner` has read it | Never written to disk or the database, as today, and out of the metadata before the runner starts. |
+| JIT configs | Kept in memory: the controller's until the runner leaves `starting`, the agent's, and the microVM's MMDS until the runner is listening | Never written to disk or the database, as today. |
 | Who changes a runner | Each phase change is a conditional update that names the phases it may come from | The scale set worker, the scheduler and agent reports can't overwrite each other, without locks. Phases only move forward, as in today's scaler. |
 | Ending a runner that may be running | Remove it from GitHub first, then stop its microVM | GitHub refuses to remove a runner that has just been given a job, so a job is never killed by a scale-down, a drain or a lost server. |
 | Storage | SQLite (pure Go driver), one file; queries with sqlc, migrations with goose | Nothing to install or run, and a few writes a second is well within what it handles. PostgreSQL can come later if people need it. See [Storage](05-storage.md). |

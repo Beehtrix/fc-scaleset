@@ -19,7 +19,9 @@ well: a few writes a second for 50 servers. If people need it later, see
 The driver is [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite),
 which is pure Go, so `CGO_ENABLED=0` builds keep working as they do in CI
 today. The database is `<stateDir>/state.db`, on a local disk (not a network
-file system), opened with:
+file system). It holds the CA key, so the state directory is the controller
+user's alone (mode 0700), and the database and its WAL files are created with
+mode 0600. It's opened with:
 
 | Setting | Why |
 |---|---|
@@ -107,6 +109,7 @@ query, so a broken query fails the build even when no other test calls it.
 | Table | Holds | Key columns |
 |---|---|---|
 | `counters` | The revision counter | `name`, `value` |
+| `ca` | The controller's own CA, when it has one: one row | `certificate`, `private_key` |
 | `servers` | One row per joined server | `id`, `name` (unique), `token_hash`, `join_token_id`, `run_number`, `run_id`, `labels`, `dedicated` (both set by the controller), `cordoned`, `draining`, `facts`, `capacity`, `checks`, `images`, `joined_at`, `last_seen_at` |
 | `join_tokens` | Unexpired join tokens | `id`, `secret_hash`, `labels`, `dedicated`, `expires_at`, `uses_left` |
 | `scale_sets` | Runtime state of each scale set, configured or still draining | `name`, `github_id`, `config` (as loaded, without secrets: enough to rebuild its GitHub client), `image_digest`, `recent_digests` (the last few, newest first, so each server can keep the newest it has ready), `paused`, `removed_at`, `status` |
@@ -122,9 +125,9 @@ The columns the scheduler adds up or filters on (`phase`, `server_id`,
 shown or passed along whole (labels, facts, checks) are JSON. A runner holds
 room on its server from `registering` until `vm_gone_at` is set, whatever its
 registration is doing: when the agent reports the microVM gone, or when the
-server is declared lost. `next_lookup_at` schedules the repeated lookups of an
-`unknown` registration. Breakers and leases live in the controller's memory,
-not here.
+server is declared lost. `next_lookup_at` schedules the lookups of an
+`unknown` registration after 1 and 10 minutes. Breakers and leases live in the
+controller's memory, not here.
 
 Indexes:
 
@@ -197,18 +200,20 @@ A garbage collector runs every hour and deletes, in batches:
 | Samples | 14 days | `retention.samples` |
 | Expired join tokens and UI sessions | none | |
 
-A runner's row is only deleted once it's `terminated`, which means its
-registration is gone. SQLite reuses the pages deleted rows free, so the file
-stops growing once retention is reached.
+A runner's row is only deleted once it's `terminated`, which means no
+registration of it can still run a job. SQLite reuses the pages deleted rows
+free, so the file stops growing once retention is reached.
 
 ## Migrations
 
 goose runs the embedded migrations when the controller starts, after it holds
-the lock below. Each migration is one transaction.
-`fc-scaleset controller migrate status` shows where a database is. The
+the lock below. Each migration is one transaction, and before the first one
+the controller writes a backup to `<stateDir>/backups`, as `controller backup`
+would. `fc-scaleset controller migrate status` shows where a database is. The
 controller refuses to start against a database migrated by a newer version, so
-a downgrade can't run old code on a new schema. Down migrations exist for
-development; in production the way back is a backup.
+a downgrade can't run old code on a new schema: the way back from an upgrade
+is that backup, which costs only the runners created since the upgrade.
+Down migrations exist for development only.
 
 ## One controller per database
 
@@ -220,7 +225,12 @@ fails to start with "another controller is using this database".
 
 `fc-scaleset controller backup <file>` writes a consistent copy while the
 controller runs. It opens its own read-only connection and uses `VACUUM INTO`,
-so it doesn't need the controller's lock. Copy the result somewhere else.
+so it doesn't need the controller's lock. The copy holds the controller's CA
+key, so it's written with mode 0600 and must be kept like the controller's
+other secrets: with the key, and a place on the network between the agents and
+the controller, someone could pose as the controller
+([Security](08-security.md#what-each-part-could-give-away)). Copy it
+somewhere else.
 
 To restore, stop the controller and run
 `fc-scaleset controller restore <backup>`. A restore can't bring back what was
@@ -237,6 +247,8 @@ revoked since the backup was taken, so it:
 
 After a restore:
 
+- The CA comes back with the database, so agents trust a controller restored
+  on a new machine, and keep their identities.
 - Agents notice the new controller instance and list their assignments again,
   so the older revision counter is harmless.
 - A restore costs jobs. Runners created after the backup are unknown to it,
@@ -251,11 +263,13 @@ After a restore:
   again.
 
 The config file holds the scale sets, so a lost database without a backup
-loses the servers' identities and the history, not the configuration. Start
-the controller with an empty database and join each server again. Agents with
-the old identity get `identity_revoked` and stop their microVMs. Runner
-registrations the old database knew about can't be removed by name any more,
-but GitHub removes them itself:
+loses the servers' identities, the CA and the history, not the
+configuration. Start the controller with an empty database, which makes a new
+CA, and join each server again with a new token (`host/install.sh agent`),
+which restarts its agent as a new server. Until then an agent can't connect,
+since it trusts only the old CA, and its microVMs carry on with what they
+have. Runner registrations the old database knew about can't be removed by
+name any more, but GitHub removes them itself:
 [ephemeral runners that haven't connected for a day, and JIT runners that never run a job](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/remove-runners).
 
 ## PostgreSQL later

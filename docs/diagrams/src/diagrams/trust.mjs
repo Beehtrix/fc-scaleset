@@ -4,7 +4,7 @@ export const meta = {
   width: 1280,
   height: 790,
   title: 'Trust boundaries and where secrets live',
-  description: 'The controller host holds the GitHub credentials, the CA key, the UI password hash and, in memory, JIT configs while each runner is starting; its database holds only hashes and history. Each server holds its own server token and the CA certificate, and JIT configs for its own runners in memory. A microVM holds its own JIT config in MMDS until fc-runner has read it, before the runner starts, and can\'t reach the host, other microVMs, private ranges or the controller, or send from another address. Agents reach the controller over TLS 1.3 with a pinned CA, a server token and a numbered run; you reach the UI with a password and a session cookie.',
+  description: 'The controller host holds the GitHub credentials, the UI password hash and, in memory, JIT configs while each runner is starting; its database holds the CA key, hashes and history, so its backups are secret. Each server holds its own server token and the CA certificate, and JIT configs for its own runners in memory. A microVM holds its own JIT config in MMDS until its runner is listening, and can\'t reach the host, other microVMs, private ranges or the controller, or send from another address. Agents reach the controller over TLS 1.3 with a pinned CA, a server token and a numbered run; you reach the UI with a password and a session cookie.',
 };
 
 function lock(d, x, y, c = 'ink') {
@@ -25,11 +25,11 @@ export default function (d) {
     x: 60, y: 370, w: 510, h: 212, color: 'white', radius: 12, label: 'holds', size: 18, labelY: 392,
     items: [
       '\u2022 GitHub App keys and tokens: files only it can read',
-      '\u2022 the CA key, and the UI password as a bcrypt hash',
+      '\u2022 the UI password, as a bcrypt hash',
       '\u2022 JIT configs in memory, while their runner is starting',
-      '\u2022 the database: token and session hashes, history;',
-      '   repository and workflow names, as in today\'s logs',
-      '\u2022 never: secrets in the config file or the database',
+      '\u2022 the database: the CA key, token and session hashes,',
+      '   history; keep its backups as safe as this host',
+      '\u2022 never: secrets in the config file or in logs',
     ],
   });
 
@@ -46,7 +46,7 @@ export default function (d) {
     ],
   });
   d.group({ x: 680, y: 566, w: 540, h: 176, label: 'each microVM', color: 'teal' });
-  d.text(700, 604, '\u2022 its JIT config, in MMDS until fc-runner has read it', { size: 16, anchor: 'start' });
+  d.text(700, 604, '\u2022 its JIT config, in MMDS until its runner is listening', { size: 16, anchor: 'start' });
   d.text(700, 632, '\u2022 Firecracker, jailer\'s chroot and seccomp, its own UID', { size: 16, anchor: 'start' });
   d.text(700, 660, '\u2022 can\'t reach the host, other microVMs, private ranges,', { size: 16, anchor: 'start' });
   d.text(700, 688, '   the controller or port 25, or send from another address', { size: 16, anchor: 'start' });

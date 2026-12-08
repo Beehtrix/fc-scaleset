@@ -5,19 +5,19 @@ the code is laid out, the order to build it in, and what's still open.
 
 ## Migrating from the single service
 
-The controller and agent replace the single service; there's no standalone
-mode afterwards. A one-server install becomes a controller and an agent on
-the same machine.
+The controller and agent replace the single service, which goes away. A
+one-server install becomes a controller and an agent on the same machine.
 
 1. Stop the old service: `sudo systemctl disable --now fc-scaleset`. A clean
    stop removes its runners from GitHub. `/var/lib/fc-scaleset/runners` should
    then be empty; any file left there is a runner to remove in GitHub's
    settings (or leave: GitHub removes it within a day).
-2. Install the controller, write `/etc/fc-scaleset/controller.yaml` from the
-   old env file (table below), and start it.
-3. Create a join token and install the agent on the same machine, pointing at
-   `https://127.0.0.1:8443`; the controller's certificate covers that address.
-   It keeps `/var/lib/fc-scaleset`, so images already pulled are reused.
+2. Run `sudo host/install.sh one-server`. It installs and starts the
+   controller and an agent, joined over `https://127.0.0.1:8443`
+   ([Controller](02-controller.md#installing-and-upgrading)). The agent keeps
+   `/var/lib/fc-scaleset`, so images already pulled are reused.
+3. Write the scale set into `/etc/fc-scaleset/controller.yaml` from the old env
+   file (table below), and reload the controller.
 4. The controller finds the existing scale set on GitHub by name and runner
    group and reuses it, as the service did on every start.
 
@@ -61,7 +61,7 @@ What happens to today's code:
 | Today | Becomes |
 |---|---|
 | `internal/firecracker` | Used by the agent, with changes. A microVM's size, boot arguments and Firecracker binaries move from the launcher's `Config` to each microVM's `Spec`, since one agent runs several shapes and, during an upgrade, two Firecracker releases. The console tail comes from a 16 KiB buffer in memory, since the log file stops at 32 MiB, and nothing reading the console may block or fail. |
-| `internal/image` | Used by the agent, with changes. `Prune` keeps a set of images, every one the assignments list or a microVM uses, rather than one. `Prepare` uses a temporary file of its own for each call, and runs its commands as the unprivileged `fcs-image` user. |
+| `internal/image` | Used by the agent, with changes. `Prune` keeps a set of images, every one the assignments list or a microVM uses, rather than one. `Prepare` uses a temporary file of its own for each call, and runs its commands as the unprivileged `fcs-image` user. A pull stops when a part decompresses to more than the image declares. |
 | `internal/network` | Used by the agent as it is. |
 | `scaler.go` | Split. Acquiring jobs, the desired count, early-exit accounting, JIT configs and removing runners go to the scale set worker. Booting, stop grace and stopping after a job go to the agent, driven by stop times. Its tests move with each part. |
 | `host.go` | The agent's host setup and launcher. |
@@ -75,24 +75,27 @@ What happens to today's code:
 Each step ends with something that runs and is tested. Three changes the
 design needs are already in today's code: `host/network-up` keeps each guest
 to its own address, `host/setup.sh` checks Firecracker against the SHA-256 in
-`versions.env`, and fc-runner-images' `fc-runner` prints the two console
-lines the agent reads, and waits for the host to clear the metadata when it
-has `waitForClear`.
+`versions.env`, and fc-runner-images' `fc-runner` prints the console line the
+agent reads, `fc-runner: listening`.
 
 1. **Store**: schema, queries, migrations, and the tests that run every
    query.
 2. **Agent and protocol**: join, connect, watch and status against a fake
    controller; the agent's host setup, network rules, image sync and microVM
    loop, on the changed `internal/firecracker` and `internal/image`. `smoke`
-   keeps working throughout.
+   keeps working throughout. In fc-runner-images, `build.sh push` adds the
+   `vnd.pipelineorbit.firecracker.uncompressed-size` annotation to each layer
+   ([Agent](03-agent.md#images)), and its README lists it with the
+   artifact's media types.
 3. **Controller core**: config, scale set workers, scheduler, fleet, JIT
    cache. End to end on one server with a real scale set.
 4. **Failures and operations**: leases, lost servers, breakers, restart
    reconciliation, drain and cordon, `ctl`, config reload. A test for every
    case in [Failures](07-failures.md).
 5. **Web**: JSON API, the React app, stats, Prometheus.
-6. **Release**: `host/install.sh`, systemd units, builds with the UI built in,
-   the README and host/README rewritten, the standalone mode removed.
+6. **Release**: `host/install.sh` (`controller`, `agent` and `one-server`),
+   systemd units and the backup timer, builds with the UI built in, the
+   README and host/README rewritten, and today's single service removed.
 
 ## Testing
 
@@ -104,7 +107,7 @@ has `waitForClear`.
   agents that speak the real protocol in-process. Each failure in
   [Failures](07-failures.md) gets a test: a lost report, a restart mid-way, a
   server that goes away, a `409` session. So does each case below, where the
-  design has to get ordering right:
+  design has to get ordering or timing right:
 
   | Case | Passes when |
   |---|---|
@@ -113,11 +116,15 @@ has `waitForClear`.
   | Two servers race for a join token's last use, and the winner's answer is lost. | One server is created; the winner's retry gets the same server; the other gets nothing. |
   | Retention shorter than a runner's lifetime, the runner's row collected, and the agent comes back with its old cursor. | The agent's next report gets `resync`, the full list doesn't have the runner, and the agent stops it without booting it again. |
   | 50 servers holding long polls, healthy reports flowing, and one report over the size limit. | Healthy leases renew within 40 seconds; the rejected report changes nothing; that server's next report, without diagnostics, gets through. |
-  | A short job ends, and its microVM exits, before `JobStarted` arrives. | The runner ends as `completed`, not as an early exit, and no breaker counts it. |
-  | An image whose runner exits as soon as it boots, on three servers. | The scale set stops on each server after three exits and everywhere once two servers have stopped it, without a burst of replacements meanwhile; the first runner that listens closes the breakers, on probation. |
-  | A guest reads its JIT config. | The runner starts only once the metadata is empty, and a guest whose metadata isn't cleared within a minute never starts its runner. |
+  | A short job ends, and its microVM exits, before `JobStarted` arrives. | The exit counts toward the breakers at once, and when `JobStarted` arrives the runner ends as `completed`, not as an early exit, and its failure is taken back. |
+  | The listener is down for 3 minutes while jobs end on two servers. | When the job messages arrive, those runners end as `completed`, their failures are taken back, and no breaker stays open. |
+  | An image whose runner exits as soon as it boots, on three servers. | The scale set stops on each server after three exits and everywhere once two servers have stopped it, without a burst of replacements meanwhile; a runner that listens closes its server's breaker, on probation, and the scale set is placed everywhere again once fewer than two are open. |
   | A runner on a lost server takes a job just before the server comes back. | GitHub refuses its removal, the runner stays, becomes `busy`, and its job finishes. |
   | A database restored from before a server was deleted. | The deleted server's token doesn't work after the restore. |
+  | A backup restored on a new machine, with an empty state directory. | Agents that joined before the backup connect without joining again. |
+  | The controller's disk is full for 10 minutes while servers report. | No server is declared lost, and once writes work again the next reports bring the database up to date. |
+  | A report with oversized host facts, and an agent that keeps a runner past its stop time. | The report gets `413` and changes nothing; the runner ends as `lifetime` 5 minutes after its stop time, counted against the server. |
+  | A server's clock is set an hour back while its runners run. | They stop at their stop times, not an hour late. |
 - **Agent**: a fake launcher and a fake controller.
 - **CI on a KVM runner**: today's smoke job grows into a controller and an
   agent on one machine, with a fake GitHub, booting the published image.

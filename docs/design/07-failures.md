@@ -34,10 +34,10 @@ controller rebuilds its view from them after any interruption.
 | What fails | Noticed by | What happens | Recovery |
 |---|---|---|---|
 | Controller process | systemd; agents' requests fail | No new runners. Running and idle runners carry on; idle ones still take jobs. | Restarts in 15 seconds; agents list again, and it reconciles from the database and their reports. |
-| The controller's disk | Failed writes | The controller stops changing things; messages from GitHub aren't acknowledged, so they come again. Agents' reports get `503`; their microVMs keep running. | Free the space, or restore a backup to a new disk. |
+| The controller's disk | Failed writes | The controller stops changing things; messages from GitHub aren't acknowledged, so they come again. Agents' reports get `503` but still renew their leases; their microVMs keep running. | Free the space, or restore a backup to a new disk: the backup carries the CA, so agents reconnect. |
 | Agent process | systemd; a connect from a newer run | Its microVMs are killed and their runners end, as a service restart does today. | Restarts in 15 seconds; replacements go elsewhere at once. |
-| A whole server | Its lease: not ready after 40 seconds, lost after 5 minutes | No new runners on it; once lost, its runners are replaced elsewhere. | It connects as a new run when it's back. |
-| The network between a server and the controller | Its lease | Jobs carry on; after 5 minutes its idle runners are removed and replaced elsewhere. | The agent stops what the controller gave up on. |
+| A whole server | Its lease: not ready after 40 seconds without a report, lost after 5 more minutes | No new runners on it; once lost, its runners are replaced elsewhere. | It connects as a new run when it's back. |
+| The network between a server and the controller | Its lease | Jobs carry on; once the server is lost, its idle runners are removed and replaced elsewhere. | The agent stops what the controller gave up on. |
 | GitHub's API | Listener and API errors | That scale set's worker backs off. Others carry on. | Automatic, once GitHub answers. |
 | The image registry | Agents' pulls | A new digest doesn't roll out; servers keep using the previous one. | Pulls are retried with backoff. |
 | A broken guest image | Runners ending, or never listening, before their job | That scale set backs off on each server, then everywhere: one runner at a time, with growing waits. | Pin a digest that works and reload. |
@@ -48,16 +48,17 @@ controller rebuilds its view from them after any interruption.
 While it's down:
 
 - Running microVMs keep running and their jobs finish. Agents enforce stop
-  times, clear each runner's metadata once `fc-runner` has read it, and clean
-  up microVMs that end.
+  times, clear each runner's metadata once it's listening, and clean up
+  microVMs that end.
 - Idle runners are registered and connected, so GitHub still gives them jobs.
 - Jobs that need a new runner wait in GitHub's queue.
 - Agents retry with backoff and keep the latest state to report.
 
 When it starts again:
 
-1. It takes the lock, migrates, loads the config and the database, and checks
-   the config against the database.
+1. It takes the lock, backs up and migrates the database if a migration is
+   due, loads the config and the database, and checks the config against
+   the database.
 2. Every server starts not ready, with a full 40 seconds to report, so the
    restart doesn't make servers look lost.
 3. Its responses carry a new instance ID, so every agent lists its
@@ -113,13 +114,12 @@ Both still reach GitHub, so:
   hearing from the server.
 - Idle runners there still get jobs from GitHub, and become `busy` the same
   way.
-- The agent clears each runner's metadata itself once `fc-runner` has read
-  it, before the runner starts, so the JIT config doesn't stay within a job's
-  reach while the controller can't be reached.
-- After 5 minutes the server is lost, and its idle runners are removed from
-  GitHub, through GitHub first, and replaced elsewhere. When the network is
-  back, the agent finds them `terminated` in its assignments and stops their
-  microVMs. Any that took a job meanwhile stay and finish it.
+- The agent clears each runner's metadata itself once the runner is
+  listening, without the controller.
+- After 5 minutes not ready, the server is lost, and its idle runners are
+  removed from GitHub, through GitHub first, and replaced elsewhere. When the
+  network is back, the agent finds them `terminated` in its assignments and
+  stops their microVMs. Any that took a job meanwhile stay and finish it.
 
 ## An agent restarts
 
@@ -134,13 +134,14 @@ drain the server first ([Agent](03-agent.md#restarts-and-shutdown)).
 
 Runners that boot but end, or never get to `listening`, before their job
 starts count against their scale set on that server, as soon as the agent
-reports them. Three in a row stop that scale set on that server; once that has
-happened on two servers, or on the only one it can use, the scheduler stops
-placing the scale set anywhere. It waits 30 seconds, then lets one runner
-through; each failure doubles the wait, up to 10 minutes, and a runner that
-gets to `listening` closes the breaker, on probation: one more failure in the
-next 10 minutes opens it again. A short job whose `JobStarted` arrives after
-its microVM exited takes its failure back.
+reports them. Three in a row stop that scale set on that server; while that's
+the case on two servers, or on the only one it can use, the scheduler places
+the scale set nowhere else either. Each of those breakers waits 30 seconds,
+then lets one runner through on its server; each failure doubles the wait, up
+to 10 minutes, and a runner that gets to `listening` closes its breaker, on
+probation: one more failure in the next 10 minutes opens it again. Once fewer
+than two are open, the scale set is placed everywhere else again. A short job
+whose `JobStarted` arrives after its microVM exited takes its failure back.
 The scale set page shows the end reason and the console tail of each failed
 runner. To roll back, put the previous digest in the config
 (`image: ...@sha256:...`) and reload. Other scale sets aren't affected. Today
@@ -172,18 +173,22 @@ that server but keep running on the others, instead of stopping everywhere.
 
 ## GitHub fails
 
-- **The message long poll fails** (network, `5xx`, authentication): the worker
-  records the error and restarts the listener with backoff, 30 seconds
-  doubling to 10 minutes. The message that was being handled wasn't
-  acknowledged, so GitHub sends it again. Without a live listener, the worker
-  adds and registers no runners.
+- **The message long poll fails** (network, `5xx`, authentication): the
+  scaleset client retries a few times first; then the worker records the
+  error and restarts the listener with backoff, 30 seconds doubling to 10
+  minutes, and back to 30 seconds once a listener has run for 10 minutes. The
+  message that was being handled wasn't acknowledged, so GitHub sends it
+  again. Without a live listener, the worker adds and registers no runners.
+  Runners whose jobs end meanwhile look like early exits until their job
+  messages arrive; messages that arrive within 10 minutes take the failures
+  back.
 - **A JIT config request fails or times out**: the runner ends as
   `registration-failed`. If the request may have reached GitHub, the worker
-  looks the runner up by name and removes it, after 1 and 10 minutes, and
-  then hourly for a day, since a request that timed out on our side can still
-  complete on GitHub's. After a day GitHub has removed such a runner itself,
-  because it never connected. A new runner replaces it after the worker's
-  backoff, and the lookups hold nothing up.
+  looks the runner up by name and removes it, now and after 1 and 10 minutes,
+  since a request that timed out on our side can still complete on GitHub's.
+  A registration that appears later never connects, since nobody has its JIT
+  config, and GitHub removes it itself. A new runner replaces it after the
+  worker's backoff, and the lookups hold nothing up.
 - **Removing a runner fails**: the worker tries again on its next pass. A
   runner it was ending (scale-down, a drain, the boot timeout) stays as it
   was meanwhile, still running. One whose microVM is already gone stays
@@ -207,7 +212,9 @@ returns errors:
 - A transaction fails as a whole, so no runner is half-moved.
 - `Scale` returns the error and the message isn't acknowledged; GitHub sends
   it again once the listener restarts.
-- Agents' reports get `503`, and agents retry. Their microVMs keep running.
+- Agents' reports get `503`, and agents retry. Their microVMs keep running,
+  and the reports still renew their leases, so the controller's own disk
+  can't get servers declared lost.
 - The UI and logs say why.
 
 A database that's corrupt (rare with WAL and `synchronous=FULL`, and mostly a
@@ -227,11 +234,12 @@ failing disk) or lost is restored from a backup
   that connects with the higher run number wins; the same number with another
   run ID is refused. The other gets `run_superseded`, stops its microVMs and
   exits without restarting, and the server's page shows the problem. Give
-  the copy its own identity by joining it again.
+  the copy its own identity by joining it again, and keep `<stateDir>/agent/`
+  out of machine images you build servers from.
 - **A proxy in front of the controller** answering `401` or `409` on its own:
   agents only stop microVMs on the controller's explicit error codes, so a
   misbehaving proxy delays work without killing jobs.
-- **A wrong clock on a server**: stop times are converted to the agent's own
-  clock ([Agent](03-agent.md#stop-times-and-clocks)) and leases are timed by
-  the controller's clock, so a skew can't stop microVMs early. The controller
-  warns above 5 seconds.
+- **A wrong clock on a server**: stop times reach the agent as time left,
+  which it counts on its monotonic clock ([Agent](03-agent.md#stop-times-and-clocks)),
+  and leases are timed by the controller's clock, so a skew can't stop
+  microVMs early or late. The controller warns above 5 seconds.

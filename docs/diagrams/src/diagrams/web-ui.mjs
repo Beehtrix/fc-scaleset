@@ -93,12 +93,12 @@ export default function (d) {
   // Scale sets table.
   d.box({ x: 240, y: 620, w: 990, h: 150, color: 'white', radius: 10, key: 'table' });
   const cols = [258, 450, 600, 830, 1010];
-  ['scale set', 'state', 'busy / idle / pending', 'image', 'breaker'].forEach((h, i) => d.text(cols[i], 640, h, { size: 15, anchor: 'start', fill: muted }));
+  ['scale set', 'state', 'busy / idle / pending', 'image', 'breakers open'].forEach((h, i) => d.text(cols[i], 640, h, { size: 15, anchor: 'start', fill: muted }));
   d.line([[252, 654], [1218, 654]], { width: 1, key: 'th' });
   const rows = [
-    ['firecracker', 'listening', '30 / 4 / 0', 'ubuntu-24.04@3b1f', 'closed'],
-    ['fc-ubuntu-26-04', 'listening', '6 / 2 / 0', 'ubuntu-26.04@9c0e', 'closed'],
-    ['big-builds', 'listening', '2 / 0 / 3', 'ubuntu-24.04@3b1f', 'closed'],
+    ['firecracker', 'listening', '30 / 4 / 0', 'ubuntu-24.04@3b1f', 'none'],
+    ['fc-ubuntu-26-04', 'listening', '6 / 2 / 0', 'ubuntu-26.04@9c0e', 'none'],
+    ['big-builds', 'listening', '2 / 0 / 3', 'ubuntu-24.04@3b1f', 'none'],
   ];
   rows.forEach((r, ri) => {
     const y = 676 + ri * 30;

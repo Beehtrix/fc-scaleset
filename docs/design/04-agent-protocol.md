@@ -43,7 +43,10 @@ are two ways to set it up:
 
 - **The controller's own CA** (the default, when `agents.certFile` is empty).
   On first start the controller creates a CA, valid for 10 years, and keeps
-  it in its state directory. It issues itself a serving certificate for the
+  its certificate and key in the database, so a backup carries it: a
+  controller restored on a new machine is still the one agents trust
+  ([Storage](05-storage.md#backups-restores-and-losing-the-database)). It
+  issues itself a serving certificate for the
   host in `agents.url` and for `localhost`, `127.0.0.1` and `::1`, so an agent
   on the same machine can use `https://127.0.0.1:8443`. The serving
   certificate is valid for a year and renewed 30 days before it expires,
@@ -74,16 +77,18 @@ response to take 65 seconds, for the long poll.
 ## Joining
 
 ```sh
-$ sudo fc-scaleset ctl join-token create --ttl 24h --uses 5 --labels pool=large,region=fsn1
+$ sudo fc-scaleset ctl join-token create --labels pool=large,region=fsn1
 fcs1.k3v9q2.Zt0b8...Qw.2f6c1e...9a
 ```
 
 A join token is `fcs1.<id>.<secret>.<CA fingerprint>`. The controller stores
 the id with a hash of the secret, the expiry, the uses left and the labels
 that servers joining with it get (with `--dedicated`, some of them can be
-[dedicated](02-controller.md#servers)). It's only good for joining, so it can
-go into cloud-init or a provisioning script, and it can be deleted at any time
-without affecting servers that already joined. Prefer one use per token.
+[dedicated](02-controller.md#servers)). It's good for one join within an hour,
+unless `--uses` and `--ttl` say otherwise, and it can be deleted at any time
+without affecting servers that already joined. Whoever holds an unused token
+can add a server, so make one per server, close to when it joins
+([Security](08-security.md#what-each-part-could-give-away)).
 
 The agent makes its own server token (32 random bytes) and saves it in
 `<stateDir>/agent/identity.json` (mode 0600) before it asks, then sends only
@@ -168,7 +173,6 @@ GET /agent/v1/assignments?since=1840&wait=50s
 {
   "revision": 1842,
   "full": false,
-  "controllerTime": "2026-12-07T18:30:05.120Z",
   "firecracker": {"version": "1.18.0"},
   "images": [
     {"reference": "ghcr.io/pipelineorbit/fc-runner-images/ubuntu-24.04@sha256:3b1f...", "diskGiB": [40, 75]}
@@ -185,7 +189,7 @@ GET /agent/v1/assignments?since=1840&wait=50s
       "memoryMiB": 16384,
       "diskGiB": 75,
       "bootArgs": "",
-      "stopAt": "2026-12-08T00:30:04Z",
+      "stopIn": 21599,
       "jitConfig": "eyJk..."
     }
   ]
@@ -212,9 +216,11 @@ GET /agent/v1/assignments?since=1840&wait=50s
   controller's JIT cache still has it. After a controller restart it may be
   missing; the agent leaves such a runner alone
   ([Failures](07-failures.md#the-controller-restarts)).
-- `controllerTime` is the controller's clock when it writes the response, not
-  when the request arrived, so a long poll's wait doesn't skew the agent's
-  deadlines ([Agent](03-agent.md#stop-times-and-clocks)).
+- `stopIn` is the seconds left until the runner's stop time, worked out when
+  the controller writes the response, not when the request arrived, so a long
+  poll's wait doesn't stretch it ([Agent](03-agent.md#stop-times-and-clocks)).
+  It's `0` once the stop time has passed, and left out while the runner has
+  none (`maxRunnerLifetime: 0`, until its job completes).
 - A server has one watch at a time. A new poll from the same run ends the
   previous one at once, with an empty answer. A controller that's shutting
   down ends every waiting poll at once the same way, so a restart doesn't
@@ -295,12 +301,15 @@ The report is the whole truth about the server, every time:
   controller restart, the agent moves to the new instance only once it has
   applied that instance's full list.
 - **It's ordered.** `seq` goes up by one with each report of a run. The
-  controller applies a report only if its `seq` is higher than the last one it
-  applied from that run, which it keeps in memory. An older or repeated report,
-  such as one a proxy delivered late, changes nothing and doesn't renew the
-  lease.
-- It renews the lease. The controller keeps leases in memory and writes the
-  server's last-seen time to the database at most every 30 seconds.
+  controller accepts a report only if its `seq` is higher than the last one it
+  accepted from that run, which it keeps in memory, and moves that mark
+  before it writes anything. An older or repeated report, such as one a proxy
+  delivered late, changes nothing and doesn't renew the lease.
+- An accepted report renews the lease at once, before anything is written,
+  so a report the controller can't store (a `503` while its disk is full)
+  still shows the server is alive. The controller doesn't apply it later: the
+  next report says everything again. Leases live in memory, and the server's
+  last-seen time is written to the database at most every 30 seconds.
 - The fleet compares the microVMs with the runners it placed there, as the
   table in [Controller](02-controller.md#servers) describes. A runner missing
   from a report only counts as gone if `observedController` is this
@@ -340,6 +349,8 @@ If a report is lost, the next one, 10 seconds later, says everything again.
 |---|---|---|
 | A join or connect request | 16 KiB | `413` |
 | A status report | 4 MiB, room for tens of thousands of microVMs | `413` |
+| `host` in a report: facts and checks | 64 KiB | `413` |
+| `images` in a report | 256 KiB | `413` |
 | `error`, per microVM | 1 KiB | The agent cuts it. |
 | `consoleTail`, per microVM | 16 KiB | The agent cuts it. |
 | Diagnostics in one report | 256 KiB | The agent sends the rest with later reports. |
@@ -351,7 +362,10 @@ If a report is lost, the next one, 10 seconds later, says everything again.
 The agent never leaves microVMs out of a report to make it fit: diagnostics
 go first. The controller rejects a report that's too big or doesn't parse as a
 whole, and never applies part of one or reads one it can't parse as an empty
-server. After a `413`, the agent's next report has no diagnostics.
+server. After a `413`, the agent's next report has no diagnostics. The limits
+on `host` and `images` are far above what a working agent sends (a few
+hundred bytes per image), so a report over them comes from a broken or
+hostile agent, and its server goes not ready.
 
 ## Errors and retries
 
@@ -378,4 +392,5 @@ other requests.
 The path carries the protocol version (`/agent/v1`). Within `v1`, changes are
 additions only, and both sides ignore fields they don't know. The controller
 supports agents of its own minor version and the one before, so upgrades go
-controller first, then servers one at a time with `drain`.
+controller first, then servers a few at a time, each drained first
+([Controller](02-controller.md#installing-and-upgrading)).

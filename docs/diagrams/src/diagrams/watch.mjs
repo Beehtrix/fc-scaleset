@@ -20,7 +20,7 @@ export default function (d) {
     [1841, 'A', 'fc-1aa idle'],
     [1842, 'B', 'fc-3f2a starting'],
     [1843, 'C', 'fc-08d2 stopping'],
-    [1844, 'B', 'fc-3f2a clear MMDS'],
+    [1844, 'B', 'fc-3f2a idle'],
     [1845, 'A', 'fc-77c1 busy'],
     [1846, 'C', 'fc-08d2 terminated'],
     [1847, 'B', 'fc-5b10 starting'],

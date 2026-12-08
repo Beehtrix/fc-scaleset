@@ -4,7 +4,7 @@ export const meta = {
   width: 1280,
   height: 880,
   title: 'What keeps working when something fails',
-  description: 'Four cases. The controller is down: microVMs keep running and talking to GitHub, agents retry, new jobs wait. A server goes away: after 40 seconds it is not ready, after 5 minutes lost, and its runners are replaced on other servers. The network between a server and the controller breaks: jobs finish, GitHub still reports them, idle runners are replaced after 5 minutes. A bad image or server: three failures in a row open a breaker that waits 30 seconds, doubling to 10 minutes, letting one runner through each time, until a runner placed after it opened is listening. Early exits count against the scale set on that server, boot failures against the server.',
+  description: 'Four cases. The controller is down: microVMs keep running and talking to GitHub, agents retry, new jobs wait. A server goes away: after 40 seconds it is not ready, after 5 more minutes lost, and its runners are replaced on other servers. The network between a server and the controller breaks: jobs finish, GitHub still reports them, idle runners are replaced once the server is lost. A bad image or server: three failures in a row open a breaker that waits 30 seconds, doubling to 10 minutes, letting one runner through each time, until a runner placed after it opened is listening. Early exits count against the scale set on that server, boot failures against the server.',
 };
 
 function vms(d, x, y, n, key, c = 'teal') {
@@ -45,7 +45,7 @@ export default function (d) {
   const steps = [
     ['0 s', 'reports stop'],
     ['40 s', 'not ready: nothing new placed'],
-    ['5 min', 'lost: idle runners removed'],
+    ['+5 min', 'lost: idle runners removed'],
     ['', 'and replaced elsewhere'],
     ['', 'busy ones: GitHub fails the'],
     ['', 'job, then reports it done'],
@@ -72,7 +72,7 @@ export default function (d) {
   d.check(196, 620);
   d.check(520, 620);
   d.text(330, 772, 'Busy runners finish, and GitHub still tells the controller.', { size: 15.5 });
-  d.text(330, 794, 'After 5 minutes the server\'s idle runners are removed and', { size: 15.5 });
+  d.text(330, 794, 'Once the server is lost, its idle runners are removed and', { size: 15.5 });
   d.text(330, 816, 'replaced. When the link is back, the agent stops them.', { size: 15.5 });
 
   // 4. A bad image or a bad server.

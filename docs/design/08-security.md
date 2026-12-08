@@ -13,21 +13,21 @@ each part.
 | Secret | Lives | Never |
 |---|---|---|
 | GitHub App private keys, tokens | Files on the controller host, named in the config, readable only by the controller's user | In the config file, the database, logs, or on servers |
-| JIT runner configs | The controller's memory until the runner leaves `starting`, 10 minutes at most; the agent's memory; the microVM's metadata until `fc-runner` has read it, before the runner starts | On any disk, or in the database |
+| JIT runner configs | The controller's memory until the runner leaves `starting`, 10 minutes at most; the agent's memory; the microVM's metadata until its runner is listening | On any disk, or in the database |
 | Server tokens | Made by the agent, kept in its `identity.json` (mode 0600, root); the controller has only a SHA-256 | In logs, or ever sent by the controller |
 | Join tokens | A SHA-256 of the secret in the database, until they expire or are deleted, used up or not, so a lost answer to a token's last join can be retried; on a new server, only until it has joined | In logs |
-| The controller's CA key | `<stateDir>` on the controller, mode 0600 | On servers (they get the certificate only) |
+| The controller's CA key | The database, so backups carry it | On servers (they get the certificate only) |
 | UI password | A bcrypt hash in a file on the controller | In the database |
 | UI sessions | A hash in the database; the cookie in your browser | Readable by page scripts (`HttpOnly`) |
 | Metrics token | A file on the controller | In logs |
 
-The database holds no secret that grants access: token and session hashes,
-and history. It does hold repository and workflow names, runner names, and
-for 7 days the console tails of runners that failed before a job started.
-Those are guest output: the runner's own messages, and anything a guest wrote
-to its console. The UI shows them as plain text, and a tail is dropped when a
-late job message shows the runner did run a job. Protect backups like today's
-logs.
+Apart from the CA key, the database holds no secret that grants access: token
+and session hashes, and history. It does hold repository and workflow names,
+runner names, and for 7 days the console tails of runners that failed before a
+job started. Those are guest output: the runner's own messages, and anything a
+guest wrote to its console. The UI shows them as plain text, and a tail is
+dropped when a late job message shows the runner did run a job. Protect
+backups like the controller's other secrets, since they hold its CA key.
 
 ## Boundaries
 
@@ -37,36 +37,53 @@ logs.
 | Agents and the controller | TLS 1.3, with the controller's CA pinned from the join token, checked in the handshake before the token is sent, or a certificate you provide; a per-server bearer token; numbered runs, so a stale process can't act |
 | Each agent and other servers' work | The token identifies one server, and every read and change is limited to that server's runners |
 | A microVM and its host | Firecracker, jailer's chroot and seccomp filters, a UID per microVM, and nftables rules: guests can't reach the host, each other, private ranges, the controller, or port 25, and can only send from their own address |
-| A guest image and its host | The image's file system is checked and grown by an unprivileged user, not root |
+| A guest image and its host | The image's file system is checked and grown by an unprivileged user, not root, and each part may only be as big as the image declares |
 | You and the web UI | A password, rate limits, an `HttpOnly`, `SameSite=Strict` session cookie, TLS unless on loopback |
 | You and `ctl` | The admin socket: mode 0600, in a directory only the controller's user can open |
 
 ## What each part could give away
 
-**A job**, in its microVM, has root there. The JIT config is gone from the
-metadata before the runner starts, so a job can't read it there; it can still
-find it in the runner's own environment, as today, where it only identifies
-that one ephemeral runner. It can't reach
+**A job**, in its microVM, has root there. It can read its runner's JIT
+config: `fc-runner` blocks the metadata address before it starts the runner,
+and the agent clears the metadata once the runner is listening, but the
+config stays in the runner's environment (`/proc/<pid>/environ`), as today.
+It only identifies that one ephemeral runner, which is already running this
+job. A job can't reach
 the agent (the host is blocked), other microVMs, or the controller, and it
 can't send from another guest's address, or from one outside the guests'
 range, which would leave without NAT. Firecracker microVMs share the host's
 CPU cores, so for jobs you don't trust to share hardware, see
 [Mixed trust](#mixed-trust).
 
+**A join token** that isn't used up lets whoever holds it add a server, which
+then runs the jobs of every scale set that may land on it, secrets included:
+the same power as a GitHub runner registration token. Tokens are good for one
+join within an hour by default. Make one per server, delete the ones you
+don't use, and give pools that run sensitive jobs dedicated labels, which a
+server joined with another pool's token doesn't get.
+
 **A server**, as root, has its server token, so it can:
 
 - read the assignments of runners placed on it, JIT configs included (it runs
   those jobs anyway, as any self-hosted runner's host can read its jobs);
-- report false state about itself, or refuse every runner. Both only affect
-  its own runners, and a refusal holds and then backs off the server, so it
-  can't make the controller register and remove runners in a loop.
+- report false state about itself. It can refuse every runner, but a refusal
+  holds and then backs off the server, so it can't make the controller
+  register and remove runners in a loop. It can keep runners past their stop
+  times, but the controller ends them 5 minutes later and counts that against
+  the server. It can claim more room than it has, which draws more of the
+  runners that may land on it; the controller can't check that. Reports are
+  capped part by part ([Agent protocol](04-agent-protocol.md#limits)), so it
+  can't flood the controller's database.
 
 It can't see other servers' assignments, get GitHub credentials, register
 runners, or change its labels: those come from its join token and
 `ctl server label`, so it can't claim a label to attract another scale set's
 jobs. Delete it with `ctl server delete` and its token stops working at once.
 The join token that brought it in is gone from its disk once it has joined,
-so taking over one server doesn't let an attacker join more.
+so taking over one server doesn't let an attacker join more. The server token
+is a bearer secret: keep `<stateDir>/agent/` out of machine images and
+backups, since a copy is the same server
+([Failures](07-failures.md#mistakes)).
 
 **The controller host** has everything: with the GitHub credentials, an
 attacker can register runners and receive any scale set's jobs and their
@@ -85,9 +102,20 @@ credentials:
   and JIT configs, so trust it as much as the controller
   ([Agent protocol](04-agent-protocol.md#tls)).
 
-**A database backup** has history and hashes, no usable secrets. Restoring
-one can't bring back a server or a join token revoked since it was taken
+**A database backup** holds the CA key, besides history and hashes. With it,
+and a place on the network between the agents and the controller, someone
+could pose as the controller: collect the server tokens agents send, and use
+them to receive those servers' runners. Keep backups as safe as the
+controller host. Restoring one can't bring back a server or a join token
+revoked since it was taken
 ([Storage](05-storage.md#backups-restores-and-losing-the-database)).
+
+**Whoever can push to a scale set's image repository** can run code in all of
+its guests, and so read its jobs' secrets, once the new build's tag is
+resolved. Pin digests for pools that run sensitive jobs
+([Mixed trust](#mixed-trust)). An image can't harm the host: each part may
+only be as big as the image declares, the agent prepares it as an
+unprivileged user, and guests run in jails.
 
 **The UI password** shows everything in the database, read-only, for every
 organization and repository the controller serves: the UI has one user. It
@@ -123,6 +151,9 @@ organizations with different trust:
   time.
 - Logs never contain credentials, tokens, JIT configs or passwords. They
   contain repository and workflow names, as today.
+- Releases are built from the committed lockfiles (`go.sum`, and
+  `package-lock.json` with `npm ci`) and a pinned sqlc, with `govulncheck` in
+  CI. Renovate proposes updates.
 - The web listener is off unless configured, on loopback by default, and
   needs TLS anywhere else.
 - As today, don't use these runners for public repositories: a pull request

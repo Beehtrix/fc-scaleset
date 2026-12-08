@@ -2,7 +2,7 @@ export const meta = {
   width: 1280,
   height: 970,
   title: 'A job from GitHub to a cleaned-up microVM',
-  description: 'Sequence: GitHub sends JobAvailable to the controller, which acquires the job, adds a pending runner, places it on a server, gets a JIT config from GitHub and answers the agent\'s long poll with it. The agent boots the microVM; fc-runner prints that it has read its config, and the agent clears the metadata before the runner starts. The runner connects to GitHub, fc-runner prints that it\'s listening, and the agent reports it listening, so it\'s idle, and it gets a job. JobStarted makes it busy. JobCompleted makes it stopping; the guest reboots, the agent reports the exit and the runner is terminated.',
+  description: 'Sequence: GitHub sends JobAvailable to the controller, which acquires the job, adds a pending runner, places it on a server, gets a JIT config from GitHub and answers the agent\'s long poll with it. The agent boots the microVM, and the runner connects to GitHub. fc-runner prints that it\'s listening; the agent clears the metadata and reports it listening, so it\'s idle, and it gets a job. JobStarted makes it busy. JobCompleted makes it stopping; the guest reboots, the agent reports the exit and the runner is terminated.',
 };
 
 export default function (d) {
@@ -39,12 +39,11 @@ export default function (d) {
   s.msg('ctl', 'agent', 476, 'fc-3f2a + JIT config: starting');
   s.msg('agent', 'vm', 498, 'jail, rootfs, tap, MMDS, boot', { labelDy: -11 });
 
-  s.msg('vm', 'agent', 552, 'console: fc-runner: config read', { labelDy: -11 });
-  s.msg('agent', 'vm', 582, 'clear MMDS, then the runner starts', { labelDy: -11 });
-  s.msg('vm', 'gh', 616, 'the runner connects to GitHub', { color: 'violet', labelAt: 0.3 });
-  d.badge(98, 650, 6);
-  s.msg('vm', 'agent', 650, 'console: fc-runner: listening', { labelDy: -11 });
-  s.msg('agent', 'ctl', 682, 'status: fc-3f2a listening: idle');
+  s.msg('vm', 'gh', 560, 'the runner connects to GitHub', { color: 'violet', labelAt: 0.3 });
+  d.badge(98, 600, 6);
+  s.msg('vm', 'agent', 600, 'console: fc-runner: listening', { labelDy: -11 });
+  s.msg('agent', 'vm', 636, 'clear MMDS', { labelDy: -11 });
+  s.msg('agent', 'ctl', 672, 'status: fc-3f2a listening: idle');
   d.badge(98, 716, 7);
   s.msg('gh', 'ctl', 716, 'JobStarted: busy');
 

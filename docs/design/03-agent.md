@@ -154,26 +154,20 @@ The reconcile loop, for every assignment:
   time passes before it boots isn't booted, and is reported as failed.
 - **Booted, runner not listening yet**: the agent reads the microVM's console
   as it writes the log, the way `smoke` reads it for the test result today,
-  for two lines the guest's `fc-runner` prints:
-  - `fc-runner: config read`. The agent puts `"waitForClear": true` next to
-    the JIT config in the metadata. `fc-runner` then prints this line once it
-    has read the config, and starts the runner only once the metadata no
-    longer holds the JIT config. The agent clears the metadata as soon as it
-    sees the line, so the JIT config has left the metadata before the runner
-    runs, let alone a job, and without waiting for the controller. If the
-    metadata isn't cleared within a minute, `fc-runner` gives up, and the
-    microVM ends.
-  - `fc-runner: listening`, once the runner says it's listening for jobs. The
-    agent's next report says so.
-
-  Both lines are part of the
+  for the line `fc-runner: listening`, which the guest's `fc-runner` prints
+  once the runner is listening for jobs. The agent then clears the JIT config
+  from the metadata, and its next report says the runner is listening. The
+  line is part of the
   [boot contract](https://github.com/pipelineorbit/fc-runner-images#boot-contract),
   like the smoke test's result lines, so the host doesn't depend on the
-  runner's own wording. A host that doesn't ask for `waitForClear`, such as
-  fc-runner-images' own `run.sh`, gets the runner started at once. An image
-  built before the lines existed prints neither, so its runners never count
-  as listening and end at the boot timeout, as with a
+  runner's own wording. An image built before the line existed never counts
+  as listening, so its runners end at the boot timeout, as with a
   [broken image](07-failures.md#a-broken-image).
+
+  Clearing the metadata is a precaution, not a boundary: `fc-runner` blocks
+  the metadata address before it starts the runner, and the config stays in
+  the runner's own environment for the whole job anyway
+  ([Security](08-security.md#what-each-part-could-give-away)).
 - **Running**: if its stop time has passed, stop it.
 - **Wanted stopped, still running**: stop it: Ctrl+Alt+Del, then kill after
   10 seconds, as today.
@@ -205,9 +199,13 @@ scheduler only uses images reported `ready`.
   and `truncate`, as an unprivileged system user (`fcs-image`, which
   `host/install.sh` creates), on files that user owns. A malformed image can
   then exploit a bug in e2fsprogs only as that user, not as root.
-- **Spread out.** The agent starts pulling a new digest after a random delay
-  of up to a minute, so a fleet doesn't hit the registry at the same moment.
-  Servers keep using the newest digest they have ready meanwhile.
+- **Declared sizes.** fc-runner-images puts each layer's size uncompressed,
+  in bytes as a decimal string, in the layer descriptor's annotation
+  `vnd.pipelineorbit.firecracker.uncompressed-size`. The agent sets that much
+  aside before it pulls, and stops a decompression that goes past it, so a
+  bad or hostile image can't fill the disk. It won't pull an image without
+  the annotation, which only builds from before it was added lack; images
+  already on the server are measured instead.
 - **One disk budget.** Images and guests share the file system, minus the
   headroom. Space is counted as the blocks actually used, not file sizes: a
   prepared root file system is a sparse file far smaller on disk than its
@@ -248,13 +246,16 @@ The controller sets a stop time for every runner: `maxRunnerLifetime` after
 it's registered, and 30 seconds after its job completed. The agent enforces
 it itself, so it holds when the controller is unreachable.
 
-The controller sends its own clock with every assignments response, taken
-when it writes the response, and the agent turns each stop time into a local
-deadline (`stop time - controller time + local time when received`). A wrong
-clock on a server then can't stop microVMs early or late. The agent keeps the
-earliest deadline it has worked out for a runner, so a repeat of the same
-assignment can't push it back. The controller still warns when a server's
-clock is more than five seconds off, since TLS and logs need it right.
+Each assignment carries the time left until its stop time (`stopIn`),
+worked out when the controller writes the response, and the agent adds it to
+its monotonic clock when the response arrives. The agent's wall clock isn't
+involved, so a wrong or corrected clock on a server can't stop microVMs
+early or late. The agent keeps the earliest deadline it has worked out for a
+runner, so a repeat of the same assignment can't push it back; a runner with
+no stop time (`maxRunnerLifetime: 0`) has no deadline until its job
+completes. The controller still warns when a server's clock is more than
+five seconds off, from the time in its reports, since TLS and logs need it
+right.
 
 ## Console logs
 
@@ -283,7 +284,7 @@ otherwise carries on:
   jobs continue and finish.
 - Stop times are enforced; microVMs that exit are cleaned up as usual.
 - A runner already received, with its JIT config, is still booted, and its
-  metadata cleared once `fc-runner` has read it.
+  metadata cleared once it's listening.
 - Nothing new arrives, so the server fills no further.
 - When the controller is back, the next report tells it everything that
   happened.
@@ -324,7 +325,9 @@ can't do for itself:
 sudo host/install.sh agent --controller https://ctl.example.com:8443 --join-token-file ./token
 ```
 
-`ctl join-token create` prints this command with a fresh token. The unit
+`ctl join-token create` prints this command with a fresh token, and
+`host/install.sh one-server` installs an agent next to the controller without
+one to copy ([Controller](02-controller.md#installing-and-upgrading)). The unit
 keeps today's settings: `KillMode=mixed`, so `SIGTERM` reaches only the agent,
 which stops its microVMs in order; `TimeoutStopSec=90`;
 `Restart=on-failure`; and a high `LimitNOFILE`. Its `RestartPreventExitStatus`

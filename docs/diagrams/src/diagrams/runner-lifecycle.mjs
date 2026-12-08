@@ -2,7 +2,7 @@ export const meta = {
   width: 1280,
   height: 830,
   title: 'Runner phases',
-  description: 'A runner moves forward through pending, registering, starting, idle, busy, stopping and terminated. The scheduler moves it to registering, the scale set worker to starting after getting a JIT config, an agent report to idle, GitHub\'s JobStarted to busy (from starting too, if it arrives before the agent\'s report) and JobCompleted to stopping. It reaches terminated once its microVM is gone and its registration removed. Side exits lead to stopping from registering, starting and idle, and from pending straight to terminated. Pending to busy count toward the desired number; registering to stopping hold server capacity; starting to terminated are visible to the agent.',
+  description: 'A runner moves forward through pending, registering, starting, idle, busy, stopping and terminated. The scheduler moves it to registering, the scale set worker to starting after getting a JIT config, an agent report to idle, GitHub\'s JobStarted to busy (from starting too, if it arrives before the agent\'s report) and JobCompleted to stopping. It reaches terminated once its microVM is gone and no registration of it can run a job. Side exits lead to stopping from registering, starting and idle, and from pending straight to terminated. Pending to busy count toward the desired number; registering to stopping hold server capacity; starting to terminated are visible to the agent.',
 };
 
 import { colors, muted } from '../sketch.mjs';
@@ -73,7 +73,7 @@ export default function (d) {
   bracket(1, 5, 530, 'holds vCPUs, memory and disk on its server, until its microVM is gone', 'green');
   bracket(2, 6, 582, 'in its agent\'s assignments (registering ones have no JIT config yet)', 'teal');
 
-  d.note({ x: 40, y: 630, w: 590, h: 78, text: 'A registration is never forgotten: the row is written before the\nJIT config is requested, and deleted only after the registration\nis gone. That replaces today\'s runner journal.', size: 16 });
+  d.note({ x: 40, y: 630, w: 590, h: 78, text: 'A registration is never forgotten: the row is written before the\nJIT config is requested, and deleted only once no registration of\nit can run a job. That replaces today\'s runner journal.', size: 16 });
   d.note({ x: 660, y: 630, w: 580, h: 78, text: 'A runner that may be running is removed from GitHub first.\nGitHub refuses to remove one that just got a job, so a scale-\ndown, a drain or a lost server never kills a job.', size: 16, color: 'green' });
   d.note({ x: 40, y: 726, w: 590, h: 78, text: 'Every change names the phases it may come from. JobStarted\ncan arrive before the agent\'s report that the runner is\nlistening, so it moves a runner from starting or idle.', size: 16, color: 'blue' });
   d.note({ x: 660, y: 726, w: 580, h: 78, text: 'Failures are counted where they belong: boot failures against\nthe server, early exits against the scale set on that server.\nThree in a row back that off, not the whole process.', size: 16, color: 'red' });
