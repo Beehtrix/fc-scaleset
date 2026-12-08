@@ -1,0 +1,43 @@
+/* Colors from the diagrams: Firecracker orange, microVM teal. */
+:root {
+  /* Text colors: links (1) and hovered links (2) need 4.5:1 on white. */
+  --vp-c-brand-1: #c2410c;
+  --vp-c-brand-2: #9a3412;
+  --vp-c-brand-3: #c2410c;
+  --vp-c-brand-soft: rgba(234, 88, 12, 0.14);
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(120deg, #ea580c 30%, #0c8599);
+  --vp-home-hero-image-background-image: linear-gradient(-45deg, #ffd8a8 50%, #c3fae8 50%);
+  --vp-home-hero-image-filter: blur(56px);
+}
+
+.dark {
+  --vp-c-brand-1: #fb923c;
+  --vp-c-brand-2: #f97316;
+  --vp-c-brand-3: #ea580c;
+}
+
+/* White text on the brand buttons needs at least 4.5:1, in both themes. */
+:root,
+.dark {
+  --vp-button-brand-text: #ffffff;
+  --vp-button-brand-bg: #c2410c;
+  --vp-button-brand-hover-text: #ffffff;
+  --vp-button-brand-hover-bg: #9a3412;
+  --vp-button-brand-active-text: #ffffff;
+  --vp-button-brand-active-bg: #7c2d12;
+}
+
+/* The diagrams carry their own paper background, so they read the same in dark mode. */
+.vp-doc img[src*='diagrams/'] {
+  display: block;
+  margin: 1.5rem auto;
+  border-radius: 14px;
+  box-shadow: 0 2px 18px rgba(0, 0, 0, 0.08);
+}
+
+.vp-doc img[src*='screenshots/'] {
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 10px;
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.12);
+}
