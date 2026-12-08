@@ -241,7 +241,8 @@ them; protect them accordingly.
   reach (job containers, a stray `curl`), not away from a determined job.
 - Guests reach the internet through NAT only. [host/network-up](host/network-up)
   blocks them from the host, each other, private and link-local ranges, and
-  outbound mail (port 25).
+  outbound mail (port 25), and drops anything a guest sends from an address
+  other than its own.
 - Don't use the scale set for public repositories: a pull request from a fork
   could run code on your server's network. Put it in a runner group limited to
   the repositories that need it.
@@ -258,7 +259,10 @@ The Go tests use fakes for GitHub, Firecracker's API and the registry; they
 don't need KVM, root or credentials. Booting a real microVM is covered by the
 `smoke` job in [CI](.github/workflows/ci.yml): on a GitHub-hosted runner with
 KVM, it runs `host/setup.sh` and `fc-scaleset smoke` with the published
-Ubuntu 24.04 image.
+Ubuntu 24.04 image. The `network` job runs
+[host/test-network-up.sh](host/test-network-up.sh), which checks
+`host/network-up`'s guest isolation, forged source addresses included, in
+network namespaces; it needs root but leaves the machine's own network alone.
 
 | Path | Contains |
 |------|----------|
@@ -267,5 +271,5 @@ Ubuntu 24.04 image.
 | [internal/network](internal/network) | Slots, tap devices |
 | [internal/image](internal/image) | Pulling OCI artifacts, preparing root file systems |
 | [host](host) | Server setup, networking, systemd unit |
-| [versions.env](versions.env) | The Firecracker release `host/setup.sh` installs |
+| [versions.env](versions.env) | The Firecracker release `host/setup.sh` installs, and its SHA-256 |
 | [docs](docs/README.md) | The proposed design for a controller and agents |

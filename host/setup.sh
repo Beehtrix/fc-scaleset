@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Prepares a server to run fc-scaleset: checks KVM, installs the
 # packages it needs, firecracker and jailer (FIRECRACKER_VERSION in
-# versions.env), the host networking (network-up) and the systemd service.
+# versions.env, checked against FIRECRACKER_SHA256), the host networking
+# (network-up) and the systemd service.
 # Tested on Ubuntu 24.04 and Debian 12, as Hetzner's installimage sets them up.
 #
 #   sudo host/setup.sh [--no-service] [--uplink <interface>]
@@ -63,14 +64,19 @@ apt-get install -y -q --no-install-recommends \
   ca-certificates curl tar coreutils e2fsprogs iproute2 nftables
 
 log "installing firecracker and jailer $FIRECRACKER_VERSION"
+[[ ${FIRECRACKER_SHA256:-} =~ ^[0-9a-f]{64}$ ]] ||
+  die "FIRECRACKER_SHA256 in versions.env must be the release tarball's SHA-256, in lowercase hex"
 tag=v$FIRECRACKER_VERSION
 tarball=firecracker-$tag-x86_64.tgz
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 release=https://github.com/firecracker-microvm/firecracker/releases/download/$tag
 curl -fsSL --retry 5 -o "$tmp/$tarball" "$release/$tarball"
-curl -fsSL --retry 5 -o "$tmp/$tarball.sha256.txt" "$release/$tarball.sha256.txt"
-(cd "$tmp" && sha256sum -c "$tarball.sha256.txt") || die "checksum of $tarball does not match"
+# Checked against the hash pinned in versions.env, so a release file replaced
+# after the pin was reviewed doesn't get installed.
+sum=$(sha256sum "$tmp/$tarball" | cut -d ' ' -f 1)
+[[ $sum == "$FIRECRACKER_SHA256" ]] ||
+  die "$tarball has SHA-256 $sum, but versions.env pins $FIRECRACKER_SHA256 (after a version bump, set FIRECRACKER_SHA256 to the new release's hash)"
 tar -xzf "$tmp/$tarball" -C "$tmp"
 install -m 0755 "$tmp/release-$tag-x86_64/firecracker-$tag-x86_64" /usr/local/bin/firecracker
 install -m 0755 "$tmp/release-$tag-x86_64/jailer-$tag-x86_64" /usr/local/bin/jailer

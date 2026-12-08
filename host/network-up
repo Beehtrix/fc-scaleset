@@ -6,6 +6,8 @@
 # - Guests (tap devices named fcs*) reach the internet through NAT out of the
 #   uplink, so the network only ever sees the server's own MAC and IP. That's
 #   what dedicated server providers' MAC filtering (Hetzner, OVH) requires.
+# - Guests can only send from their own address, so a job (root in its
+#   microVM) can't send spoofed traffic, which providers lock servers for.
 # - Guests can't reach the host, each other, private or link-local ranges, or
 #   send mail on port 25.
 # - If Docker runs on the host, its FORWARD policy (drop) gets an exception.
@@ -45,6 +47,17 @@ table inet fc_scaleset {
     }
   }
 
+  # A guest can only send from its own address: a packet from a tap device
+  # has to come from an address routed through that device, which is only its
+  # guest's /30 (strict reverse path filtering). The kernel's rp_filter can't
+  # be made strict for the taps alone: it takes the higher of a device's
+  # value and "all"'s, and systemd sets "all" to 2, loose. Runs before
+  # conntrack, so forged packets don't get connection entries.
+  chain prerouting {
+    type filter hook prerouting priority raw; policy accept;
+    iifname "$TAP_MATCH" fib saddr . iif oif missing drop
+  }
+
   # Nothing from a guest to the host itself. MMDS requests never get here:
   # Firecracker answers them before they reach the tap device.
   chain input {
@@ -52,9 +65,12 @@ table inet fc_scaleset {
     iifname "$TAP_MATCH" drop
   }
 
+  # The saddr rule catches a --subnet outside GUEST_RANGE: its traffic would
+  # miss the NAT below and leave the uplink with the guest's own address.
   chain forward {
     type filter hook forward priority filter - 1; policy accept;
     iifname "$TAP_MATCH" meta nfproto ipv6 drop
+    iifname "$TAP_MATCH" ip saddr != $GUEST_RANGE drop
     iifname "$TAP_MATCH" oifname != "$UPLINK" drop
     iifname "$TAP_MATCH" ip daddr @blocked drop
     iifname "$TAP_MATCH" tcp dport 25 drop

@@ -13,7 +13,7 @@ function dot(d, x, y, c) {
 
 export default function (d) {
   d.text(40, 36, 'The web UI', { size: 30, anchor: 'start' });
-  d.text(40, 68, 'The overview page, as a sketch. Every page refreshes itself every 5 seconds while it\'s open.', { size: 17, anchor: 'start', fill: muted });
+  d.text(40, 68, 'The overview page, as a sketch. Pages refresh every 5 seconds while open, stats every minute.', { size: 17, anchor: 'start', fill: muted });
 
   // Browser window.
   d.box({ x: 30, y: 92, w: 1220, h: 690, color: 'white', radius: 10, key: 'win' });

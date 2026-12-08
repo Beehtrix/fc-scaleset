@@ -5,7 +5,8 @@ joins once, connects every time it starts, then keeps one long poll open for
 its assignments and sends its full state every 10 seconds. It's the
 Kubernetes list-and-watch contract, with each watch carried by a long poll
 that ends after at most 50 seconds, and every message is safe to lose or
-repeat.
+repeat. A message that arrives late, after a newer one, is recognized and
+ignored.
 
 Agents don't ask for work. The controller's scheduler, which sees every
 server, decides where each runner goes, so the fleet is used evenly rather
@@ -19,35 +20,56 @@ can't take ([Agent](03-agent.md#loops)).
 | Request | Auth | Does |
 |---|---|---|
 | `POST /agent/v1/join` | Join token | Trades a join token for the server's identity. Once per server. |
-| `POST /agent/v1/connect` | Server token | Starts a run of the agent, with a new run ID. |
+| `POST /agent/v1/connect` | Server token | Starts a run of the agent. |
 | `GET /agent/v1/assignments?since=<revision>&wait=50s` | Server token | Returns the assignments that changed after `since`, waiting up to `wait` for one. |
 | `PUT /agent/v1/status` | Server token | The server's full state. Also renews its lease. |
 
 Every request after joining carries `Authorization: Bearer <server token>` and
-`FCS-Run-ID: <run ID>`. Every response carries `FCS-Controller: <instance ID>`,
-a random ID the controller picks each time it starts. The agent API listens
-on its own address (`agents.listen`), apart from the web UI, so the UI can
-stay private while servers reach the agent port.
+`FCS-Run: <run number>.<run ID>` ([Connecting](#connecting)). Every response
+carries `FCS-Controller: <instance ID>`, a random ID the controller picks each
+time it starts.
+
+The server a request is about comes from its token, never from the body. A
+request can only read or change that server's runners: a status report that
+names another server's runner is treated as naming an unknown one.
+
+The agent API listens on its own address (`agents.listen`), apart from the
+web UI, so the UI can stay private while servers reach the agent port.
 
 ## TLS
 
-The agent API is always HTTPS. There are two ways to set it up:
+The agent API is always HTTPS, TLS 1.3 only: both ends are fc-scaleset. There
+are two ways to set it up:
 
-- **The controller's own CA** (the default, when `agents.certFile` is empty):
-  on first start the controller creates a CA and a serving certificate for the
-  host in `agents.url`, and keeps them in its state directory. It renews the
-  serving certificate before it expires; the CA stays the same. Join tokens
-  carry the CA's SHA-256 fingerprint. When an agent joins, it accepts the
-  controller's certificate only if it chains to a CA with that fingerprint,
-  then saves that CA and trusts nothing else from then on. Nobody copies CA
-  files around, and nobody needs an "insecure" flag.
-- **Your own certificate**, from a public CA or your own (a reverse proxy in
-  front works too): set `certFile` and `keyFile`. Join tokens then carry no
-  fingerprint, and agents check the certificate against the system's roots, or
-  `caFile` in their config.
+- **The controller's own CA** (the default, when `agents.certFile` is empty).
+  On first start the controller creates a CA, valid for 10 years, and keeps
+  it in its state directory. It issues itself a serving certificate for the
+  host in `agents.url` and for `localhost`, `127.0.0.1` and `::1`, so an agent
+  on the same machine can use `https://127.0.0.1:8443`. The serving
+  certificate is valid for a year and renewed 30 days before it expires,
+  without a restart. Join tokens carry the CA's SHA-256 fingerprint.
+- **Your own certificate**, from a public CA or your own: set `certFile` and
+  `keyFile`. Join tokens then carry no fingerprint, and agents check the
+  certificate against the system's roots, or `caFile` in their config. A
+  reload picks up renewed files.
+
+The controller sends its CA certificate in the TLS handshake, after the
+serving certificate. When an agent joins, it checks, before sending anything:
+that the chain includes a CA whose SHA-256 matches the token's fingerprint,
+that this CA signed the serving certificate, that the certificate is valid
+now, and that it names the host in the controller URL. From then on it trusts
+only the CA it saved, with the usual hostname and expiry checks. It never
+falls back to anything weaker, and never follows a redirect. Nobody copies CA
+files around, and nobody needs an "insecure" flag.
 
 Replacing the controller's CA means joining the agents again; that's rare
 enough not to automate in the first version.
+
+Anything that terminates TLS in front of the agent port, such as a load
+balancer, sees server tokens and JIT configs. Trust it like the controller,
+and make sure it neither logs nor buffers request and response bodies.
+Assignments are sent with `Cache-Control: no-store`. It must also allow a
+response to take 65 seconds, for the long poll.
 
 ## Joining
 
@@ -58,9 +80,10 @@ fcs1.k3v9q2.Zt0b8...Qw.2f6c1e...9a
 
 A join token is `fcs1.<id>.<secret>.<CA fingerprint>`. The controller stores
 the id with a hash of the secret, the expiry, the uses left and the labels
-that servers joining with it get. It's only good for joining, so it can go
-into cloud-init or a provisioning script, and it can be deleted at any time
-without affecting servers that already joined.
+that servers joining with it get (with `--dedicated`, some of them can be
+[dedicated](02-controller.md#servers)). It's only good for joining, so it can
+go into cloud-init or a provisioning script, and it can be deleted at any time
+without affecting servers that already joined. Prefer one use per token.
 
 The agent makes its own server token (32 random bytes) and saves it in
 `<stateDir>/agent/identity.json` (mode 0600) before it asks, then sends only
@@ -70,36 +93,69 @@ its SHA-256:
 POST /agent/v1/join
 {"token": "fcs1.k3v9q2.Zt0b8...", "name": "fsn1-04", "tokenHash": "9b2e..."}
 
-200 {"serverID": "8d3f...", "labels": {"pool": "large", "region": "fsn1"}, "ca": "-----BEGIN CERTIFICATE-----..."}
+200 {"serverID": "8d3f...", "labels": {"pool": "large", "region": "fsn1"}}
 ```
 
-Joining can be retried safely. If the answer is lost, or the agent crashes
-before saving it, it asks again with the same token hash and gets the same
-server back, even when that used up the join token's last use. The
-controller never has a secret it could leak or would need to send twice: it
-keeps only the hash. The agent then saves the server ID and the CA next to its
-token.
+In one transaction, the controller checks the join token, takes one of its
+uses, creates the server with a new ID and the token's labels, and records
+which join token and token hash it was created with.
 
-Server names are unique: joining with the name of a server that's still
-reporting fails, and joining with the name of one that's lost replaces it.
-The labels come from the join token, never from the agent, and can be changed
-later with `ctl server label` ([Controller](02-controller.md#servers)).
+Joining can be retried safely. If the answer is lost, or the agent crashes
+before saving it, it asks again with the same join token and token hash and
+gets the same server back, even when that used up the join token's last use,
+until the join token expires or is deleted. Any other combination can't
+recover it. The controller never has a secret it could leak or would need to
+send twice: it keeps only hashes.
+
+Once its server ID is saved, the agent deletes the join token file, since it
+won't need it again, and warns in its log if it can't.
+
+Server names are unique. Joining with the name of a server that exists fails,
+even a lost one: a lost server may only be cut off from the controller, still
+running jobs, and taking over its name would revoke it. To reuse a name,
+delete the old server first (`ctl server delete`). A new server always gets a
+new ID, and only the labels of the token it joined with.
 
 ## Connecting
 
 ```http
 POST /agent/v1/connect
-FCS-Run-ID: 6f1c0e9a-...
+FCS-Run: 42.6f1c0e9a
 {"agentVersion": "0.4.0"}
 
 200 {"server": "fsn1-04", "reportInterval": "10s", "leaseDuration": "40s"}
 ```
 
-An agent picks a new random run ID every time it starts. Its leftover
-microVMs are already dead by then (see [Agent](03-agent.md#starting-up)), so a
-new run ID makes the controller move every runner it had on that server to
-`stopping`, in the same transaction that records the run ID. Only then does
-the agent list its assignments, so it can't be handed a runner from before.
+A run is one start of the agent. It has a run number, which the agent adds
+one to and saves in `<stateDir>/agent/run` (synced to disk) every time it
+starts, and a random run ID. A random ID alone would only show that two runs
+are different; the number shows which one is newer. The agent sends both with
+every request, and reuses them when it retries.
+
+| Connect from a run that, compared with the one the controller has, is | Controller |
+|---|---|
+| Newer (a higher number) | A new run. In one transaction, it records the run and moves every runner it had on that server to `stopping` (`agent-restarted`): the agent killed their microVMs when it started ([Agent](03-agent.md#starting-up)). Only then does the agent list its assignments, so it can't be handed a runner from before. |
+| The same (number and ID) | A retry. Same answer, nothing changes. |
+| Older, or the same number with another ID | `409 run_superseded`. Nothing changes. |
+
+So a connect that was delayed in the network, from a process that has since
+been replaced, can't end the newer process's runners.
+
+Other requests carry the run too:
+
+- From the current run: answered as usual.
+- From a newer run than the controller knows: `409 reconnect_required`. The
+  agent sends connect again with the same run, instead of exiting. This
+  happens after the controller's database is restored from a backup taken
+  before the agent last started; the microVMs the restored database doesn't
+  know are then stopped
+  ([Storage](05-storage.md#backups-restores-and-losing-the-database)).
+- From an older run, or the same number with another ID:
+  `409 run_superseded`.
+
+A long poll checks the run and the server's token again when it wakes, before
+it answers, so a poll that was waiting when its run was replaced or its
+server deleted gets the error rather than assignments.
 
 ## Watching assignments
 
@@ -119,7 +175,7 @@ GET /agent/v1/assignments?since=1840&wait=50s
   ],
   "runners": [
     {
-      "name": "fc-3f2a9c1d",
+      "name": "fc-3f2a9c1d07be4e15",
       "revision": 1842,
       "scaleSet": "firecracker",
       "phase": "starting",
@@ -130,7 +186,6 @@ GET /agent/v1/assignments?since=1840&wait=50s
       "diskGiB": 75,
       "bootArgs": "",
       "stopAt": "2026-12-08T00:30:04Z",
-      "clearMetadata": false,
       "jitConfig": "eyJk..."
     }
   ]
@@ -150,18 +205,28 @@ GET /agent/v1/assignments?since=1840&wait=50s
 - The agent remembers `revision` and asks from there next time.
 - When the `FCS-Controller` instance ID changes, the controller has restarted,
   maybe from a backup with an older counter, so the agent asks with
-  `since=0` again. A full list is small: one server's runners.
+  `since=0` again. A full list is small: one server's runners. It also asks
+  for one when a status answer says `resync` ([Status](#status)).
 - `images` and `firecracker` are small and always complete.
 - `jitConfig` is only there while the runner is `starting` and the
-  controller's JIT cache still has it.
+  controller's JIT cache still has it. After a controller restart it may be
+  missing; the agent leaves such a runner alone
+  ([Failures](07-failures.md#the-controller-restarts)).
+- `controllerTime` is the controller's clock when it writes the response, not
+  when the request arrived, so a long poll's wait doesn't skew the agent's
+  deadlines ([Agent](03-agent.md#stop-times-and-clocks)).
+- A server has one watch at a time. A new poll from the same run ends the
+  previous one at once, with an empty answer. A controller that's shutting
+  down ends every waiting poll at once the same way, so a restart doesn't
+  wait 50 seconds for them.
 
 How the controller answers, and why it can't skip a change:
 
-1. Every write that agents need to see (a runner's phase, desired state, stop
-   time or metadata flag) takes the next value of a single counter row in the
-   same transaction, and stamps it on the row it changes. The counter is one
-   row, so a second writer waits for the first to commit: commits happen in
-   revision order, on SQLite and PostgreSQL alike.
+1. Every transaction that changes what agents see (a runner's phase, desired
+   state or stop time) takes the next value of a single counter row as its
+   first statement, and stamps it on the rows it changes. Write transactions
+   run one at a time, so they commit in revision order
+   ([Storage](05-storage.md#revisions-and-conditional-updates)).
 2. To answer, the controller reads the counter first (`C`), then the server's
    assignments with a revision above `since` (or all of them, for a full
    list), and returns `C` as the next `revision`. Everything at or below `C`
@@ -170,25 +235,29 @@ How the controller answers, and why it can't skip a change:
    which is harmless.
 3. A runner that changed several times is sent once, as it is now. The agent
    only needs the latest state.
-4. If there's nothing, the handler waits on the notifier, which fires after
-   every commit that touches the server (and after image or Firecracker
-   changes, for every server). A lost wake-up costs at most one `wait`.
+4. If there's nothing, the handler gives back its database connection and
+   waits on the notifier, which fires after every commit that touches the
+   server (and after image or Firecracker changes, for every server). A lost
+   wake-up costs at most one `wait`.
 
 There's no event log to fall behind, so no "revision too old" error.
-Answering is one indexed query on `(server_id, revision)`.
+Answering is one indexed query on `(server_id, revision)`. A gap the watch
+can't see, such as a termination whose row the garbage collector deleted
+while the agent was away for weeks, is caught by `resync` instead.
 
 ## Status
 
 ```http
 PUT /agent/v1/status
-FCS-Run-ID: 6f1c0e9a-...
+FCS-Run: 42.6f1c0e9a
 {
+  "seq": 318,
   "observedController": "c41e7b...",
   "observedRevision": 1842,
   "agentTime": "2026-12-07T18:30:06.002Z",
   "host": {
     "os": "Ubuntu 24.04.3 LTS", "kernel": "6.8.0-88-generic", "cpus": 16, "memoryMiB": 128512,
-    "allocatable": {"vcpus": 16, "memoryMiB": 124416, "diskGiB": 1580, "microVMs": 16384},
+    "allocatable": {"vcpus": 16, "memoryMiB": 124416, "diskGiB": 1580, "microVMs": 16384, "parallelLaunches": 4},
     "usage": {"cpuPercent": 41.5, "memoryUsedMiB": 70211, "diskFreeGiB": 812, "load1": 6.2},
     "firecracker": {"version": "1.18.0", "installed": ["1.18.0"]},
     "checks": [
@@ -201,24 +270,35 @@ FCS-Run-ID: 6f1c0e9a-...
     {"digest": "sha256:3b1f...", "diskGiB": 75, "state": "ready"}
   ],
   "microVMs": [
-    {"name": "fc-3f2a9c1d", "state": "running", "listening": true, "since": "2026-12-07T18:30:05.9Z"},
-    {"name": "fc-9be04a7c", "state": "exited", "exit": "guest-reboot", "since": "2026-12-07T18:29:51Z"},
-    {"name": "fc-12aa0b3e", "state": "failed", "error": "copy root file system: no space left on device", "consoleTail": "..."},
-    {"name": "fc-5b10e2d4", "state": "refused", "error": "needs 16384 MiB of memory, 9216 MiB free"}
+    {"name": "fc-3f2a9c1d07be4e15", "state": "running", "listening": true, "since": "2026-12-07T18:30:05.9Z"},
+    {"name": "fc-9be04a7c51d203aa", "state": "exited", "exit": "guest-reboot", "since": "2026-12-07T18:29:51Z"},
+    {"name": "fc-12aa0b3e9f47c860", "state": "failed", "error": "copy root file system: no space left on device", "consoleTail": "..."},
+    {"name": "fc-5b10e2d43c8e9f01", "state": "refused", "error": "needs 16384 MiB of memory, 9216 MiB free"}
   ]
 }
 
-200 {"done": ["fc-9be04a7c"]}
+200 {"done": ["fc-9be04a7c51d203aa"], "resync": false}
 ```
 
 MicroVM states are `preparing` (taken, from the moment it arrives, even while
 it waits for a launch slot), `booting`, `running` (with `listening` once the
-runner said it's listening for jobs), `stopping`, `exited` (`exit` is
+runner is listening for jobs), `stopping`, `exited` (`exit` is
 `guest-reboot`, `stopped` or `crashed`), `failed` (it never started; `error`
 says why) and `refused` (the agent couldn't take it; `error` says why).
 
 The report is the whole truth about the server, every time:
 
+- **It's a consistent snapshot.** The agent applies each assignments response
+  (taking or refusing every new runner) and moves its observed instance and
+  revision in one step, under the lock the report is read under. So a report
+  can't claim a revision without the runners that came with it. After a
+  controller restart, the agent moves to the new instance only once it has
+  applied that instance's full list.
+- **It's ordered.** `seq` goes up by one with each report of a run. The
+  controller applies a report only if its `seq` is higher than the last one it
+  applied from that run, which it keeps in memory. An older or repeated report,
+  such as one a proxy delivered late, changes nothing and doesn't renew the
+  lease.
 - It renews the lease. The controller keeps leases in memory and writes the
   server's last-seen time to the database at most every 30 seconds.
 - The fleet compares the microVMs with the runners it placed there, as the
@@ -226,33 +306,69 @@ The report is the whole truth about the server, every time:
   from a report only counts as gone if `observedController` is this
   controller's instance ID and `observedRevision` is at least the revision at
   which the runner was assigned. That covers a runner placed a moment ago, a
-  report the agent wrote before it read its latest assignments (which can
-  happen just as a controller restarts), and a database restored from a
-  backup, whose counter is lower than revisions the agent saw before. The
-  agent moves both values to a new instance only once it has applied that
-  instance's full list.
+  report the agent wrote before it read its latest assignments, and a
+  database restored from a backup, whose counter is lower than revisions the
+  agent saw before.
 - Host facts, checks and images replace the previous ones. They're written to
   the database when they change, and sampled for metrics every minute.
 - The answer lists, in `done`, the reported microVMs that have ended
   (`exited`, `failed` or `refused`, and cleaned up) and that the controller
   has finished with: their runners are `terminated`, or it doesn't know them.
-  The agent stops reporting those, so a runner row deleted by the retention
-  rules can't make an agent report an exit forever. A microVM that's still
-  running is never in `done`, whatever the controller knows: if it isn't in
-  the assignments, the agent stops it first and reports the exit. The agent
-  still remembers every runner it took or refused in this run, so a repeated
-  assignment can't boot one twice, or boot one it refused.
+  The agent stops reporting those, once their console tail, if any, has been
+  delivered, so a runner row deleted by the retention rules can't make an
+  agent report an exit forever. A microVM that's still running is never in
+  `done`.
+- The answer sets `resync` when the report lists a microVM that isn't over
+  (`preparing`, `booting` or `running`) that the controller doesn't expect
+  there: one it doesn't know, has terminated, or placed on another server.
+  The agent's next poll asks for a full list, which doesn't include it, so
+  the agent cancels it before it boots, or stops it.
+
+Diagnostics, `error` and `consoleTail`, are cleaned by the agent: valid UTF-8,
+no NUL bytes, no control characters other than newlines and tabs, and no
+terminal escape sequences. The controller checks them again, and stores them
+apart from the report's other changes, so a diagnostic it can't store never
+fails a report. Each console tail is delivered once: it goes with the next
+report that has room for it in the diagnostics budget, until a report that
+includes it is accepted, and later reports leave it out.
 
 If a report is lost, the next one, 10 seconds later, says everything again.
 
+## Limits
+
+| What | Limit | Beyond it |
+|---|---|---|
+| A join or connect request | 16 KiB | `413` |
+| A status report | 4 MiB, room for tens of thousands of microVMs | `413` |
+| `error`, per microVM | 1 KiB | The agent cuts it. |
+| `consoleTail`, per microVM | 16 KiB | The agent cuts it. |
+| Diagnostics in one report | 256 KiB | The agent sends the rest with later reports. |
+| Reports per server | 1 a second, averaged over 10 seconds | `429` with `Retry-After` |
+| Long polls per server | 1 | The older one ends at once. |
+| Join attempts per address | 10 a minute | `429` with `Retry-After` |
+| Any request but a long poll's wait | 15 seconds of handling | `503` |
+
+The agent never leaves microVMs out of a report to make it fit: diagnostics
+go first. The controller rejects a report that's too big or doesn't parse as a
+whole, and never applies part of one or reads one it can't parse as an empty
+server. After a `413`, the agent's next report has no diagnostics.
+
 ## Errors and retries
+
+The controller says why it refuses something with a code in the body, such as
+`{"error": "run_superseded"}`. The agent only stops microVMs on one of the
+codes below; a bare status code without one, as a proxy or a load balancer
+might return, is retried like a network error.
 
 | Answer | Agent does |
 |---|---|
-| Network error, timeout, `5xx` | Retries with backoff: 1 second, doubling to 30, with jitter. Everything carries on locally ([Agent](03-agent.md#when-the-controller-is-unreachable)). |
-| `401` | Its identity was revoked (`ctl server delete`). It stops its microVMs and exits with a status that systemd won't restart (`RestartPreventExitStatus`). Join again with a new token. |
-| `409` on any request with a run ID | Another agent process connected as this server later. This one stops its microVMs and exits. The controller warns if two keep taking turns, which means two machines share an identity file. |
-| `426` on connect | The controller doesn't support this agent's version; the message says which ones it does. The agent retries every minute, so upgrading either side fixes it. |
+| Network error, timeout, `5xx`, or any `4xx` without a code below | Retries with backoff: 1 second, doubling to 30, with jitter. Its microVMs keep running and everything carries on locally ([Agent](03-agent.md#when-the-controller-is-unreachable)). |
+| `401 identity_revoked` | The server was deleted (`ctl server delete`), or the controller's database doesn't have it. The agent stops its microVMs and exits with a status that systemd won't restart (`RestartPreventExitStatus`). Join again with a new token. |
+| `409 run_superseded` | A newer run connected as this server: another process, or another machine with a copy of this state directory. The agent stops its microVMs and exits without restarting, so two machines sharing an identity stop rather than take turns. The controller shows the problem on the server's page. |
+| `409 reconnect_required` | Sends connect again with the same run. Nothing is stopped. |
+| `413` | Sends its next report without diagnostics. |
+| `429` | Waits as `Retry-After` says. |
+| `426 version_unsupported` on connect | The controller doesn't support this agent's version; the message says which ones it does. The agent retries every minute, so upgrading either side fixes it. |
 
 Timeouts: the agent's HTTP client allows 70 seconds for a long poll and 15 for
 other requests.

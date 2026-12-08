@@ -19,6 +19,7 @@ web:
   listen: "127.0.0.1:8080"
   passwordFile: /etc/fc-scaleset/ui-password
   metricsTokenFile: /etc/fc-scaleset/metrics-token   # optional
+  trustedProxies: [127.0.0.1]   # a reverse proxy on the same host
   certFile: ""
   keyFile: ""
 ```
@@ -29,6 +30,13 @@ web:
 - On any address other than loopback it needs `certFile` and `keyFile`,
   because a password crosses it. A reverse proxy that terminates TLS can talk
   to a loopback listener instead.
+- Behind a reverse proxy, list it in `trustedProxies`. The controller then
+  takes the client's address and scheme from the proxy's `X-Forwarded-For` and
+  `X-Forwarded-Proto`, and from nobody else's, so rate limits apply per
+  client rather than to the proxy, and nobody can claim another address by
+  sending those headers directly.
+- A reload re-reads the password, metrics token and certificate files, so a
+  renewed certificate or a new password takes effect without a restart.
 
 ## Signing in
 
@@ -40,17 +48,24 @@ sudo systemctl reload fc-scaleset-controller
 ```
 
 - `POST /api/v1/session` with the password creates a session: 32 random bytes
-  in an `HttpOnly`, `SameSite=Strict` cookie (`Secure` unless on loopback HTTP).
-  The database keeps only a hash of it, so sessions survive restarts. Sessions
-  end after 12 hours unused, or 7 days.
+  in an `HttpOnly`, `SameSite=Strict` cookie. The cookie is `Secure` whenever
+  the browser uses HTTPS, which includes HTTPS to a trusted proxy in front of
+  a loopback listener; only a browser on the controller's own host, talking
+  HTTP to loopback, gets one without it. The database keeps only a hash of
+  the session, so sessions survive restarts. Sessions end after 12 hours
+  unused, or 7 days.
 - Each session records which password hash it was made with. Changing the
   password ends every session.
-- Five wrong passwords from one address in five minutes get `429` for the
-  rest of those five minutes; many wrong passwords from anywhere slow every
-  login down.
+- Rate limits come before the password is checked, because checking a bcrypt
+  hash takes real CPU time. Five wrong passwords from one client in five
+  minutes get `429` for the rest of those five minutes. At most two password
+  checks run at once, the table of clients is bounded, and passwords over 72
+  bytes (bcrypt's limit) are refused outright. A flood of wrong passwords can
+  slow logins down, but can't starve the controller.
 - `/metrics` also accepts `Authorization: Bearer <token>` with the token in
-  `metricsTokenFile`, because Prometheus can't sign in. `/healthz` and
-  `/readyz` need nothing.
+  `metricsTokenFile`, compared in constant time, because Prometheus can't sign
+  in. The token works on `/metrics` only. `/healthz` and `/readyz` need
+  nothing.
 - Responses carry a strict Content Security Policy (`default-src 'self'`, no
   framing), `nosniff` and `no-referrer`. The API only accepts JSON, and with
   `SameSite=Strict` cookies another site can't make requests as you.
@@ -95,6 +110,11 @@ web/
 
 - TanStack Query fetches each page's data and refetches it every 5 seconds
   while the tab is visible, so pages stay current without a push channel.
+  Stats are the exception: they're refetched every minute.
+- The API's reads go through the database's read-only connections, so a busy
+  UI can't hold up agents' reports ([Storage](05-storage.md#sqlite)).
+- Console tails and every other text that comes from a guest or from GitHub is
+  rendered as plain text, never as HTML or terminal colors.
 - Plain CSS modules and a few CSS variables, with light and dark themes; no
   component library.
 - `go build` without Node gives a controller without the UI. Release builds
@@ -121,12 +141,14 @@ The overview is **Healthy** when nothing below applies, and otherwise lists
 each problem:
 
 - A server is not ready or lost, has a failing check, low disk, an open
-  breaker, an image that won't pull, or a clock more than 5 seconds off.
-- A scale set's listener isn't running (with the error), or its breaker is
-  open.
+  breaker, an image that won't pull, a clock more than 5 seconds off, or a
+  second machine using its identity.
+- A scale set's listener isn't running (with the error), or a breaker of its
+  is open, on one server or everywhere.
 - A runner has been `pending` for more than 5 minutes (with the reason it
   can't be placed).
 - The last config reload failed.
+- A certificate the controller serves expires within 30 days.
 
 ## Stats
 
@@ -138,12 +160,14 @@ overall:
 | Waiting time | From the job being queued to a runner getting it (`queueTime` to `runnerAssignTime` in GitHub's job messages), p50 and p95 |
 | Run time | From a runner getting the job to its end, p50 and p95 |
 | Results | Jobs by result: succeeded, failed, canceled |
-| Boot time | From placing a runner to its microVM running, p50 and p95 |
+| Boot time | From placing a runner to its runner listening, p50 and p95 |
 | Ends | Runners by end reason: completed, early exit, boot failed, refused, lifetime, lost |
 | Busy share | Busy runners over all running ones, from the samples |
 | Fleet use | vCPUs and memory used over what servers offer, from the samples |
 
-Percentiles are computed in Go, the same way on both database engines.
+Percentiles are computed in Go. The controller works the stats out at most
+once a minute for each scale set and range, and serves them from memory in
+between, so viewers don't add database work.
 
 ## Prometheus
 
@@ -161,6 +185,11 @@ controller exports what they report too.
 | `fcs_server_ready`, `fcs_server_breaker_open`, `fcs_server_report_age_seconds` | `server` |
 | `fcs_server_vcpus`, `fcs_server_memory_bytes` | `server`, `kind` (`allocatable`, `allocated`) |
 | `fcs_server_cpu_usage_ratio`, `fcs_server_memory_used_bytes`, `fcs_server_disk_free_bytes`, `fcs_server_microvms` | `server` |
+| `fcs_server_launches_waiting`, `fcs_server_clock_skew_seconds` | `server` |
+| `fcs_github_requests_total` | `scale_set`, `call`, `outcome` |
+| `fcs_unknown_registrations` | `scale_set` |
+| `fcs_certificate_expiry_timestamp_seconds` | `certificate` (`ca`, `agents`, `web`) |
+| `fcs_config_reload_success`, `fcs_config_reload_timestamp_seconds` | |
 
 Plus the Go runtime and process metrics.
 

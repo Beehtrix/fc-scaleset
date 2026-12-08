@@ -37,7 +37,7 @@ export default function (d) {
 
   // A fleet.
   d.group({ x: 660, y: 110, w: 590, h: 620, label: 'a fleet' });
-  const db2 = d.cylinder({ x: 675, y: 135, w: 135, h: 100, label: 'SQLite or\nPostgreSQL', size: 16 });
+  const db2 = d.cylinder({ x: 675, y: 135, w: 135, h: 100, label: 'SQLite', size: 18 });
   const ctl2 = d.box({ x: 835, y: 140, w: 210, h: 96, color: 'blue', label: 'controller', sub: 'a small VM, or on a server', size: 21 });
   const gh2 = d.cloud({ x: 1070, y: 122, w: 170, h: 96, label: 'GitHub', size: 20 });
   d.arrow(ctl2, db2, { head: 'both' });

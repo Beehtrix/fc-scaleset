@@ -16,8 +16,8 @@ the same machine.
 2. Install the controller, write `/etc/fc-scaleset/controller.yaml` from the
    old env file (table below), and start it.
 3. Create a join token and install the agent on the same machine, pointing at
-   `https://127.0.0.1:8443`. It keeps `/var/lib/fc-scaleset`, so images already
-   pulled are reused.
+   `https://127.0.0.1:8443`; the controller's certificate covers that address.
+   It keeps `/var/lib/fc-scaleset`, so images already pulled are reused.
 4. The controller finds the existing scale set on GitHub by name and runner
    group and reuses it, as the service did on every start.
 
@@ -38,7 +38,7 @@ extra state directories, tap prefixes, subnets and UID ranges go away.
 | `--log-level`, `--log-format` | The same flags on `fc-scaleset controller` and `fc-scaleset agent` |
 | `fc-scaleset delete` | `fc-scaleset ctl scaleset delete` |
 | `fc-scaleset smoke`, `fc-scaleset image pull` | Unchanged, on a server |
-| `host/setup.sh`, `host/network-up` | `host/install.sh agent`; the agent applies the network rules itself |
+| `host/setup.sh`, `host/network-up` | `host/install.sh agent`; the agent applies the network rules itself, with the additions in [Agent](03-agent.md#network-rules) |
 
 ## Code layout
 
@@ -49,9 +49,9 @@ internal/agent/            start-up, loops, host setup, microVM manager
 internal/agentapi/         the protocol's request and response types, and the agent's client
 internal/store/            queries, migrations, generated code, the Store
 internal/web/              Chi handlers: UI, JSON API, /metrics
-internal/firecracker/      unchanged
-internal/network/          unchanged
-internal/image/            unchanged
+internal/firecracker/      as today, with the changes below
+internal/network/          as today
+internal/image/            as today, with the changes below
 web/                       the React app
 docs/                      these documents
 ```
@@ -60,23 +60,31 @@ What happens to today's code:
 
 | Today | Becomes |
 |---|---|
-| `internal/firecracker`, `internal/network`, `internal/image` | Used by the agent as they are. |
+| `internal/firecracker` | Used by the agent, with changes. A microVM's size, boot arguments and Firecracker binaries move from the launcher's `Config` to each microVM's `Spec`, since one agent runs several shapes and, during an upgrade, two Firecracker releases. The console tail comes from a 16 KiB buffer in memory, since the log file stops at 32 MiB, and nothing reading the console may block or fail. |
+| `internal/image` | Used by the agent, with changes. `Prune` keeps a set of images, every one the assignments list or a microVM uses, rather than one. `Prepare` uses a temporary file of its own for each call, and runs its commands as the unprivileged `fcs-image` user. |
+| `internal/network` | Used by the agent as it is. |
 | `scaler.go` | Split. Acquiring jobs, the desired count, early-exit accounting, JIT configs and removing runners go to the scale set worker. Booting, stop grace and stopping after a job go to the agent, driven by stop times. Its tests move with each part. |
 | `host.go` | The agent's host setup and launcher. |
 | `journal.go` | Replaced by the `runners` table and its `registration` column. |
 | `config.go`, `main.go` | The two config files, and the new commands. |
+| `host/network-up` | A template in the agent, with the additions in [Agent](03-agent.md#network-rules). [host/test-network-up.sh](../../host/test-network-up.sh) is adapted to test the template. |
+| `versions.env` | Already pins the SHA-256 of the Firecracker release `host/setup.sh` installs; gains those of the other releases agents may install, and sqlc's version. |
 
 ## Build order
 
-Each step ends with something that runs and is tested.
+Each step ends with something that runs and is tested. Three changes the
+design needs are already in today's code: `host/network-up` keeps each guest
+to its own address, `host/setup.sh` checks Firecracker against the SHA-256 in
+`versions.env`, and fc-runner-images' `fc-runner` prints the two console
+lines the agent reads, and waits for the host to clear the metadata when it
+has `waitForClear`.
 
-1. **Store**: schema, queries, both engines, migrations, the conformance
-   suite, PostgreSQL in CI.
+1. **Store**: schema, queries, migrations, and the tests that run every
+   query.
 2. **Agent and protocol**: join, connect, watch and status against a fake
-   controller; the agent's host setup, image sync and microVM loop, on today's
-   launcher. `smoke` keeps working throughout. In fc-runner-images, the boot
-   contract names the runner's "listening for jobs" line, which the agent
-   uses to tell a ready runner from a booted microVM.
+   controller; the agent's host setup, network rules, image sync and microVM
+   loop, on the changed `internal/firecracker` and `internal/image`. `smoke`
+   keeps working throughout.
 3. **Controller core**: config, scale set workers, scheduler, fleet, JIT
    cache. End to end on one server with a real scale set.
 4. **Failures and operations**: leases, lost servers, breakers, restart
@@ -90,12 +98,26 @@ Each step ends with something that runs and is tested.
 
 - **Unit tests with fakes**, as today: GitHub, Firecracker's API and the
   registry. No KVM, root or credentials needed.
-- **Store**: the conformance suite on SQLite always, and on PostgreSQL in CI.
+- **Store**: every query run against a real SQLite database.
 - **Controller**: a fake GitHub behind the small interfaces the worker uses
   (the listener's client, and the JIT, remove and lookup calls), and fake
   agents that speak the real protocol in-process. Each failure in
   [Failures](07-failures.md) gets a test: a lost report, a restart mid-way, a
-  server that goes away, a `409` session.
+  server that goes away, a `409` session. So does each case below, where the
+  design has to get ordering right:
+
+  | Case | Passes when |
+  |---|---|
+  | A connect's answer is lost, and its retry arrives after a newer run has connected, with a long poll still waiting. | The newer run keeps its runners and lease; the old run changes nothing and gets no JIT config. |
+  | Two reports from one run arrive out of order; a report is taken while a new runner is being assigned; a second server reports at the same time. | The newer facts win, the late report doesn't renew the lease, the new runner isn't taken for a missing one, and the other server's runners are untouched. |
+  | Two servers race for a join token's last use, and the winner's answer is lost. | One server is created; the winner's retry gets the same server; the other gets nothing. |
+  | Retention shorter than a runner's lifetime, the runner's row collected, and the agent comes back with its old cursor. | The agent's next report gets `resync`, the full list doesn't have the runner, and the agent stops it without booting it again. |
+  | 50 servers holding long polls, healthy reports flowing, and one report over the size limit. | Healthy leases renew within 40 seconds; the rejected report changes nothing; that server's next report, without diagnostics, gets through. |
+  | A short job ends, and its microVM exits, before `JobStarted` arrives. | The runner ends as `completed`, not as an early exit, and no breaker counts it. |
+  | An image whose runner exits as soon as it boots, on three servers. | The scale set stops on each server after three exits and everywhere once two servers have stopped it, without a burst of replacements meanwhile; the first runner that listens closes the breakers, on probation. |
+  | A guest reads its JIT config. | The runner starts only once the metadata is empty, and a guest whose metadata isn't cleared within a minute never starts its runner. |
+  | A runner on a lost server takes a job just before the server comes back. | GitHub refuses its removal, the runner stays, becomes `busy`, and its job finishes. |
+  | A database restored from before a server was deleted. | The deleted server's token doesn't work after the restore. |
 - **Agent**: a fake launcher and a fake controller.
 - **CI on a KVM runner**: today's smoke job grows into a controller and an
   agent on one machine, with a fake GitHub, booting the published image.
@@ -107,10 +129,12 @@ Each step ends with something that runs and is tested.
 - Should the UI get buttons for cordon, drain and pause, now that it has a
   password? The API would then need CSRF tokens.
 - When the fleet is full, should some scale sets go first (priorities or
-  quotas)? For now it's oldest pending runner first.
-- A standby controller: PostgreSQL's advisory lock makes waiting for the lock
-  easy, but taking over a scale set waits for GitHub to expire the old
-  message session.
+  quotas)? For now scale sets take turns, oldest pending runner first within
+  each.
+- A standby controller. It would need a shared database, so PostgreSQL first
+  ([Storage](05-storage.md#postgresql-later)), a lock or lease the standby can
+  wait on, with a fencing check on every write, and patience: taking over a
+  scale set waits for GitHub to expire the old message session.
 - Keeping microVMs across agent restarts, by finding their Firecracker
   processes and API sockets again from their jails.
 - Full console logs in the UI: agents have no open port, so the controller
@@ -118,9 +142,19 @@ Each step ends with something that runs and is tested.
 - Preparing a runner's jail while it's still `registering`, to take the root
   file system copy out of the boot time on ext4.
 - arm64 servers, which need arm64 images and Firecracker builds.
-- Moving data between SQLite and PostgreSQL.
+- PostgreSQL, if people need it ([Storage](05-storage.md#postgresql-later)).
 - Disk overcommit: the default (1) sets each runner's whole disk aside, which
   is safe but may leave room unused on servers whose jobs write little.
+- Rotating a server's token without deleting the server, which stops its
+  microVMs. For now a token is rotated by draining, deleting and joining the
+  server again.
+- Limits on what one microVM can take from its neighbors: cgroups for the
+  microVMs, with room kept back for the host, and Firecracker's rate limiters
+  for disk and network. Today's service doesn't have them either.
+- Rolling a new image out to a few servers first, rather than to every server
+  at once. For now, pin digests to choose when a build reaches a pool.
+- Keeping room for a large runner that's waiting while smaller ones keep
+  taking the space it needs. For now, give large shapes servers of their own.
 - A sweep for registrations nobody tracks any more (after a lost database),
   instead of waiting for GitHub to remove them. The scaleset client has no
   call to list a scale set's runners, so it would need the REST API.

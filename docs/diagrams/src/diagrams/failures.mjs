@@ -4,7 +4,7 @@ export const meta = {
   width: 1280,
   height: 880,
   title: 'What keeps working when something fails',
-  description: 'Four cases. The controller is down: microVMs keep running and talking to GitHub, agents retry, new jobs wait. A server goes away: after 40 seconds it is not ready, after 5 minutes lost, and its runners are replaced on other servers. The network between a server and the controller breaks: jobs finish, GitHub still reports them, idle runners are replaced after 5 minutes. A bad image or server: three failures in a row open a breaker that waits 30 seconds, doubling to 10 minutes, letting one runner through each time, until a runner starts a job.',
+  description: 'Four cases. The controller is down: microVMs keep running and talking to GitHub, agents retry, new jobs wait. A server goes away: after 40 seconds it is not ready, after 5 minutes lost, and its runners are replaced on other servers. The network between a server and the controller breaks: jobs finish, GitHub still reports them, idle runners are replaced after 5 minutes. A bad image or server: three failures in a row open a breaker that waits 30 seconds, doubling to 10 minutes, letting one runner through each time, until a runner placed after it opened is listening. Early exits count against the scale set on that server, boot failures against the server.',
 };
 
 function vms(d, x, y, n, key, c = 'teal') {
@@ -54,7 +54,7 @@ export default function (d) {
     d.text(945, 150 + i * 30, t, { size: 15, anchor: 'start', fill: muted });
     d.text(995, 150 + i * 30, s, { size: 15.5, anchor: 'start' });
   });
-  d.text(1060, 404, 'A new run ID when it comes', { size: 15.5 });
+  d.text(1060, 404, 'A new run when it comes', { size: 15.5 });
   d.text(1060, 426, 'back: everything it had ends,', { size: 15.5 });
   d.text(1060, 448, 'and it starts afresh.', { size: 15.5 });
 
@@ -77,8 +77,8 @@ export default function (d) {
 
   // 4. A bad image or a bad server.
   d.group({ x: 650, y: 494, w: 600, h: 370, label: 'a bad image, or a bad server' });
-  d.text(670, 536, 'early exits count against the scale set;', { size: 16, anchor: 'start' });
-  d.text(670, 560, 'boot failures and refusals count against the server', { size: 16, anchor: 'start' });
+  d.text(670, 536, 'early exits count against the scale set on that server;', { size: 16, anchor: 'start' });
+  d.text(670, 560, 'boot failures count against the server', { size: 16, anchor: 'start' });
   const row = 620;
   const marks = [['x', 690], ['x', 730], ['x', 770]];
   for (const [, x] of marks) d.cross(x, row);
@@ -89,9 +89,9 @@ export default function (d) {
   d.box({ x: 1120, y: row - 22, w: 110, h: 44, color: 'green', label: 'closed', size: 15, radius: 8, key: 'w3' });
   d.text(730, 664, '3 in a row', { size: 15, fill: muted });
   d.text(935, 664, 'one runner', { size: 15, fill: muted });
-  d.text(1095, 664, 'job started', { size: 15, fill: muted });
-  d.text(950, 724, 'While a breaker is open, the scheduler skips that scale set', { size: 15.5 });
-  d.text(950, 746, 'or server. Waits double up to 10 minutes. Other scale sets', { size: 15.5 });
-  d.text(950, 768, 'and servers carry on; today, three failures in a row stop', { size: 15.5 });
+  d.text(1095, 664, 'listening', { size: 15, fill: muted });
+  d.text(950, 724, 'Open on two servers, a scale set backs off everywhere.', { size: 15.5 });
+  d.text(950, 746, 'Waits double up to 10 minutes. Other scale sets and', { size: 15.5 });
+  d.text(950, 768, 'servers carry on; today, three failures in a row stop', { size: 15.5 });
   d.text(950, 790, 'the whole process.', { size: 15.5 });
 }

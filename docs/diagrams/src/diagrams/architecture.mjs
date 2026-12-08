@@ -2,7 +2,7 @@ export const meta = {
   width: 1280,
   height: 790,
   title: 'fc-scaleset: one controller, many servers',
-  description: 'The controller holds one goroutine per scale set that long-polls GitHub, a scheduler, the agent API and an optional web UI, with its state in SQLite or PostgreSQL. Each server runs an agent that connects out to the controller, pulls guest images and boots one Firecracker microVM per runner. Runners in the microVMs talk to GitHub directly.',
+  description: 'The controller holds one goroutine per scale set that long-polls GitHub, a scheduler, the agent API and an optional web UI, with its state in one SQLite file. Each server runs an agent that connects out to the controller, pulls guest images and boots one Firecracker microVM per runner. Runners in the microVMs talk to GitHub directly.',
 };
 
 export default function (d) {
@@ -23,7 +23,7 @@ export default function (d) {
       '\u2022 reads scale sets from a config file',
     ],
   });
-  const db = d.cylinder({ x: 100, y: 620, w: 330, h: 130, label: 'SQLite (default) or PostgreSQL', sub: 'runners, servers, jobs, metrics' });
+  const db = d.cylinder({ x: 100, y: 620, w: 330, h: 130, label: 'SQLite', sub: 'runners, servers, jobs, metrics' });
   d.arrow(ctl, db, { head: 'both', fromT: 0.48, toT: 0.5, label: 'sqlc, goose', labelDx: 44, labelDy: 0 });
 
   const browser = d.browser({ x: 465, y: 655, w: 150, h: 95, label: 'you' });

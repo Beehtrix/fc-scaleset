@@ -139,14 +139,15 @@ pulls whatever the tag points to when it starts.
 ## What setup.sh does
 
 [setup.sh](setup.sh) is safe to run again; rerun it after changing
-`FIRECRACKER_VERSION` in [versions.env](../versions.env).
+`FIRECRACKER_VERSION` and `FIRECRACKER_SHA256` in [versions.env](../versions.env).
 
 - Checks the CPU architecture, `/dev/kvm` (loading `kvm_intel` or `kvm_amd`
   if needed) and cgroup v2.
 - Installs `nftables`, `e2fsprogs`, `iproute2` and `curl`.
 - Installs `firecracker` and `jailer` from the pinned
-  [Firecracker release](https://github.com/firecracker-microvm/firecracker/releases),
-  after checking the release's SHA-256, into `/usr/local/bin`.
+  [Firecracker release](https://github.com/firecracker-microvm/firecracker/releases)
+  into `/usr/local/bin`, after checking the download against the SHA-256
+  pinned in `versions.env` (not a checksum file from the same release).
 - Turns on IPv4 forwarding (`/etc/sysctl.d/90-fc-scaleset.conf`).
 - Installs [network-up](network-up) and `/etc/fc-scaleset/network.env`.
 - Installs [fc-scaleset.service](fc-scaleset.service) and,
@@ -170,6 +171,12 @@ server's own MAC and IP. It also:
 
 - drops everything from guests to the host itself (Firecracker answers their
   metadata requests before those reach the tap device)
+- drops packets a guest sends from any address but its own: a job has root in
+  its microVM and could change the guest's address, and providers lock
+  servers that send spoofed traffic. A packet from a tap device has to come
+  from an address routed through that device, which is only its guest's /30
+  (strict reverse path filtering, in nftables because the kernel's
+  `rp_filter` can't be made strict for the tap devices alone)
 - drops guest traffic to other guests, private ranges (RFC 1918, CGNAT),
   link-local and multicast addresses, and the other interfaces
 - drops outgoing mail (TCP port 25), which providers watch for abuse
@@ -180,7 +187,11 @@ The rules are in their own nftables table, `inet fc_scaleset`, and
 don't touch other tables. Settings are in
 `/etc/fc-scaleset/network.env`: `UPLINK` (detected from the default
 route when empty), `TAP_MATCH` (`fcs*`) and `GUEST_RANGE` (`172.16.0.0/12`,
-which contains every `--subnet` you use). Guests have IPv4 only.
+which contains every `--subnet` you use: guest traffic from outside it is
+dropped rather than sent out without NAT). Guests have IPv4 only.
+[test-network-up.sh](test-network-up.sh) checks these rules, with the
+default settings, in network namespaces, so it doesn't touch the server's own
+network: `sudo host/test-network-up.sh`.
 
 Guests resolve names with the servers in `--dns` (default `1.1.1.1` and
 `8.8.8.8`). Hetzner's own resolvers, `185.12.64.1` and `185.12.64.2`, are

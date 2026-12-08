@@ -4,7 +4,7 @@ export const meta = {
   width: 1280,
   height: 680,
   title: 'Placing pending runners',
-  description: 'The scheduler takes pending runners oldest first, across scale sets. For each, it filters servers: ready, not cordoned or backing off, labels match, image ready, room for the vCPUs and memory. Spread then picks the server with the most free memory after placing. A runner that fits nowhere waits with a reason, and smaller runners behind it are still placed.',
+  description: 'The scheduler takes pending runners with scale sets in turn, oldest first within each. For each, it filters servers: ready, not cordoned or backing off, labels match (dedicated ones too), image ready, room for the vCPUs, memory and disk, and not too many boots in flight. Spread then picks the server with the most free memory after placing. A runner that fits nowhere waits with a reason, and smaller runners behind it are still placed.',
 };
 
 function card(d, x, y, name, scaleSet, shape, c, key) {
@@ -36,7 +36,7 @@ export default function (d) {
   d.text(40, 36, 'Placing pending runners', { size: 30, anchor: 'start' });
   d.text(40, 68, 'One scheduler goroutine places every runner, so two can\'t take the same room.', { size: 17, anchor: 'start', fill: muted });
 
-  d.text(175, 116, 'pending, oldest first', { size: 18 });
+  d.text(175, 116, 'pending: scale sets take turns', { size: 18 });
   card(d, 40, 136, 'fc-91aa', 'firecracker', '4 vCPU, 16 GiB', 'yellow', 'c1');
   card(d, 40, 222, 'fc-77d2', 'big-builds', '16 vCPU, 96 GiB', 'red', 'c2');
   card(d, 40, 308, 'fc-0c3e', 'fc-ubuntu-26-04', '2 vCPU, 8 GiB, pool=large', 'white', 'c3');
@@ -54,9 +54,9 @@ export default function (d) {
   const steps = [
     'ready: a report in the last\n40 s, host checks passing',
     'not cordoned, draining,\nbacking off or low on disk',
-    'has the scale set\'s\nserver labels',
+    'labels match, and the\nserver\'s dedicated ones',
     'image ready at\nits disk size',
-    'room for its vCPUs,\nmemory and disk',
+    'room: vCPUs, memory,\ndisk, boots in flight',
   ];
   steps.forEach((t, i) => {
     const y = fy + 44 + i * 64;

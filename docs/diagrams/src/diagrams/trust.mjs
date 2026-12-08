@@ -4,7 +4,7 @@ export const meta = {
   width: 1280,
   height: 790,
   title: 'Trust boundaries and where secrets live',
-  description: 'The controller host holds the GitHub credentials, the CA key, the UI password hash and, in memory, JIT configs until a microVM boots; its database holds only hashes and history. Each server holds its own server token and the CA certificate, and JIT configs for its own runners in memory. A microVM holds its own JIT config in MMDS until its job starts and can\'t reach the host, other microVMs or private ranges. Agents reach the controller over TLS 1.3 with a pinned CA and a server token; you reach the UI with a password and a session cookie.',
+  description: 'The controller host holds the GitHub credentials, the CA key, the UI password hash and, in memory, JIT configs while each runner is starting; its database holds only hashes and history. Each server holds its own server token and the CA certificate, and JIT configs for its own runners in memory. A microVM holds its own JIT config in MMDS until fc-runner has read it, before the runner starts, and can\'t reach the host, other microVMs, private ranges or the controller, or send from another address. Agents reach the controller over TLS 1.3 with a pinned CA, a server token and a numbered run; you reach the UI with a password and a session cookie.',
 };
 
 function lock(d, x, y, c = 'ink') {
@@ -26,7 +26,7 @@ export default function (d) {
     items: [
       '\u2022 GitHub App keys and tokens: files only it can read',
       '\u2022 the CA key, and the UI password as a bcrypt hash',
-      '\u2022 JIT configs in memory, until each microVM is up',
+      '\u2022 JIT configs in memory, while their runner is starting',
       '\u2022 the database: token and session hashes, history;',
       '   repository and workflow names, as in today\'s logs',
       '\u2022 never: secrets in the config file or the database',
@@ -46,15 +46,15 @@ export default function (d) {
     ],
   });
   d.group({ x: 680, y: 566, w: 540, h: 176, label: 'each microVM', color: 'teal' });
-  d.text(700, 604, '\u2022 its own JIT config, in MMDS until its job starts (as today)', { size: 16, anchor: 'start' });
+  d.text(700, 604, '\u2022 its JIT config, in MMDS until fc-runner has read it', { size: 16, anchor: 'start' });
   d.text(700, 632, '\u2022 Firecracker, jailer\'s chroot and seccomp, its own UID', { size: 16, anchor: 'start' });
-  d.text(700, 660, '\u2022 can\'t reach the host, other microVMs, private ranges', { size: 16, anchor: 'start' });
-  d.text(700, 688, '   or port 25', { size: 16, anchor: 'start' });
+  d.text(700, 660, '\u2022 can\'t reach the host, other microVMs, private ranges,', { size: 16, anchor: 'start' });
+  d.text(700, 688, '   the controller or port 25, or send from another address', { size: 16, anchor: 'start' });
   d.text(700, 716, '\u2022 a job has passwordless sudo: the microVM is the boundary', { size: 16, anchor: 'start' });
 
   d.arrow(ctl, gh, { fromSide: 'top', fromT: 0.5, toSide: 'left', toT: 0.6, via: [{ x: 180, y: 162 }], head: 'both', label: 'HTTPS, App or token', labelAt: 0.25, labelDx: 82, labelDy: 0 });
   lock(d, 180, 222);
-  d.arrow(agent, ctl, { label: 'TLS 1.3, pinned CA,\nserver token, run ID', labelDy: -26 });
+  d.arrow(agent, ctl, { label: 'TLS 1.3, pinned CA,\nserver token, run', labelDy: -26 });
   lock(d, 625, 312, 'green');
   d.arrow({ x: 1150, y: 560 }, gh, { toSide: 'right', toT: 0.6, via: [{ x: 1150, y: 162 }], dashed: true, color: 'violet', label: 'its runner only', labelAt: 0.35, labelDx: 56, labelDy: 0 });
 

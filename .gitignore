@@ -1,3 +1,5 @@
 output/
 bin/
 node_modules/
+# Local working files, never committed.
+/scratch/

@@ -69,6 +69,21 @@ jobs:
         if: failure()
         run: sudo sh -c 'tail -n 300 /mnt/fc-scaleset/logs/*.log' || true
 
+  network:
+    name: Network rules
+    # host/network-up's guest isolation, in network namespaces.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install nftables and ping
+        run: |
+          if ! command -v nft >/dev/null || ! command -v ping >/dev/null; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends nftables iputils-ping
+          fi
+      - run: sudo host/test-network-up.sh
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
