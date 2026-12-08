@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,7 +33,7 @@ func newTestAgent(t *testing.T, f *fakeController, name string) *testAgent {
 	cfg.StateDir = filepath.Join(dir, "state")
 	cfg.JoinTokenFile = filepath.Join(dir, "join-token")
 	require.NoError(t, cfg.Validate())
-	ta := &testAgent{Agent: New(&cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), "0.1.0-test")}
+	ta := &testAgent{Agent: New(&cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), "0.1.0-test", nil)}
 	ta.jitter = func() float64 { return 0 }
 	ta.sleep = func(ctx context.Context, d time.Duration) error {
 		ta.sleeps = append(ta.sleeps, d)
@@ -150,6 +151,8 @@ func TestConnectStopsAtTheWrongCertificate(t *testing.T) {
 }
 
 func TestStateDirectoriesAreCreated(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
 	base := t.TempDir()
 	dir := filepath.Join(base, "a", "b", "c")
 	require.NoError(t, mkdirAllSynced(dir, 0o700))
@@ -368,4 +371,29 @@ func TestCAFileWhenTheTokenHasNoCA(t *testing.T) {
 		_, err = a.Connect(context.Background(), id)
 		require.NoError(t, err)
 	})
+}
+
+func TestOneAgentPerServerAndNoSingleServiceBesideIt(t *testing.T) {
+	old := runDir
+	runDir = t.TempDir()
+	defer func() { runDir = old }()
+
+	lock, err := lockHost("fcs")
+	require.NoError(t, err)
+	_, err = lockHost("other")
+	assert.ErrorContains(t, err, "another agent is running on this server")
+	require.NoError(t, lock.Close())
+
+	// A single service holds its tap lock, under another prefix.
+	service, err := flockFile(filepath.Join(runDir, "tap-legacy.lock"))
+	require.NoError(t, err)
+	_, err = lockHost("fcs")
+	assert.ErrorContains(t, err, `tap prefix "legacy" runs on this server`)
+	assert.ErrorContains(t, otherTapUsers("fcs"), "legacy")
+	require.NoError(t, service.Close())
+
+	lock, err = lockHost("fcs")
+	require.NoError(t, err)
+	assert.NoError(t, otherTapUsers("fcs"), "its own lock isn't another's")
+	require.NoError(t, lock.Close())
 }

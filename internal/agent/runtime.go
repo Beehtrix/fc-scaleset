@@ -37,6 +37,10 @@ type runtime struct {
 	host     HostView
 	logger   *slog.Logger
 
+	// onSpecs gets the Firecracker release and images of every answer,
+	// which are always complete.
+	onSpecs func(agentapi.FirecrackerSpec, []agentapi.ImageSpec)
+
 	// Tests shorten these.
 	emptyWait      time.Duration
 	reconcileEvery time.Duration
@@ -266,6 +270,9 @@ func (r *runtime) apply(a agentapi.Assignments, controller string) {
 	for _, ra := range a.Runners {
 		r.applyOneLocked(ra, now)
 	}
+	if r.onSpecs != nil {
+		r.onSpecs(a.Firecracker, a.Images)
+	}
 	r.controller, r.revision = controller, a.Revision
 	// Only a full list answers a resync; a poll that was already waiting
 	// when one was asked for doesn't.
@@ -337,6 +344,9 @@ func (r *runtime) endLocked(v *vm, reason string, now time.Time) {
 func (r *runtime) refusalLocked(ra agentapi.Assignment, need Resources) string {
 	if ra.Name == "" || ra.Image == "" || need.VCPUs < 1 || need.MemoryMiB < 1 || need.DiskGiB < 1 {
 		return "the assignment is incomplete"
+	}
+	if reason := r.host.NotReady(); reason != "" {
+		return "the server isn't ready: " + reason
 	}
 	alloc := r.host.Allocatable()
 	var used Resources
@@ -746,4 +756,32 @@ func (r *runtime) snapshot() (agentapi.Status, map[string]sentDiagnostics) {
 		st.MicroVMs = append(st.MicroVMs, m)
 	}
 	return st, sent
+}
+
+// imagesInUse is the digests of the images of every runner the agent
+// holds, queued, booting or running: they mustn't be pruned.
+func (r *runtime) imagesInUse() map[string]bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[string]bool{}
+	for _, v := range r.vms {
+		if !agentapi.Over(v.state) {
+			out[digestOf(v.spec.Image)] = true
+		}
+	}
+	return out
+}
+
+// pendingDiskGiB is the disk of the runners taken but not booted yet,
+// which their copies will take.
+func (r *runtime) pendingDiskGiB() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, v := range r.vms {
+		if v.state == agentapi.VMPreparing || v.state == agentapi.VMBooting {
+			n += v.resources.DiskGiB
+		}
+	}
+	return n
 }

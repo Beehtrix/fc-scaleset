@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -180,7 +181,15 @@ func mkdirAllSynced(path string, mode os.FileMode) error {
 			return err
 		}
 	}
-	if err := os.Mkdir(path, mode); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := os.Mkdir(path, mode); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return nil
+		}
+		return err
+	}
+	// The mode asked for, whatever the umask: fcs-image has to reach the
+	// images under the state directory.
+	if err := os.Chmod(path, mode); err != nil {
 		return err
 	}
 	return syncDir(filepath.Dir(path))
@@ -193,4 +202,73 @@ func syncDir(dir string) error {
 	}
 	defer d.Close()
 	return d.Sync()
+}
+
+// runDir holds the host-wide locks the agent and the single service share.
+var runDir = "/run/fc-scaleset"
+
+// lockHost takes the locks that make the agent the only user of the
+// guests' network on this server: one agent per server, since there's one
+// inet fc_scaleset table, and the tap prefix's lock that the single service
+// takes too. It fails if another fc-scaleset service holds any tap lock.
+func lockHost(prefix string) (io.Closer, error) {
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		return nil, err
+	}
+	agent, err := flockFile(filepath.Join(runDir, "agent.lock"))
+	if err != nil {
+		return nil, errors.New("another agent is running on this server: there's one per server")
+	}
+	taps, err := flockFile(filepath.Join(runDir, "tap-"+prefix+".lock"))
+	if err != nil {
+		agent.Close()
+		return nil, fmt.Errorf("another fc-scaleset service uses the tap prefix %q", prefix)
+	}
+	if err := otherTapUsers(prefix); err != nil {
+		taps.Close()
+		agent.Close()
+		return nil, err
+	}
+	return closers{taps, agent}, nil
+}
+
+// otherTapUsers fails if another process holds a tap lock other than
+// prefix's: a single service, whose rules share the agent's table.
+func otherTapUsers(prefix string) error {
+	locks, _ := filepath.Glob(filepath.Join(runDir, "tap-*.lock"))
+	for _, path := range locks {
+		if path == filepath.Join(runDir, "tap-"+prefix+".lock") {
+			continue
+		}
+		f, err := flockFile(path)
+		if err != nil {
+			other := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "tap-"), ".lock")
+			return fmt.Errorf("an fc-scaleset service with the tap prefix %q runs on this server, and its network rules share the agent's table: stop it", other)
+		}
+		f.Close()
+	}
+	return nil
+}
+
+type closers []io.Closer
+
+func (c closers) Close() error {
+	var errs []error
+	for _, x := range c {
+		errs = append(errs, x.Close())
+	}
+	return errors.Join(errs...)
+}
+
+// flockFile takes an exclusive lock on path, held until the file is closed.
+func flockFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
