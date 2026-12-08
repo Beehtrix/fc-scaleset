@@ -210,7 +210,10 @@ GET /agent/v1/assignments?since=1840&wait=50s
   ones included, so the agent hears about every end. When there are none,
   the request waits up to `wait` (at most 55 seconds) for a change, then
   returns an empty list.
-- The agent remembers `revision` and asks from there next time.
+- The agent remembers `revision` and asks from there next time. Revisions
+  start at 1, so `since=0` only ever asks for a full list; a full list at
+  revision 0, from a controller that hasn't changed anything yet, makes the
+  agent wait a few seconds before asking again, rather than ask in a loop.
 - When the `FCS-Controller` instance ID changes, the controller has restarted,
   maybe from a backup with an older counter, so the agent asks with
   `since=0` again. A full list is small: one server's runners. It also asks
@@ -348,9 +351,10 @@ Diagnostics, `error` and `consoleTail`, are cleaned by the agent: valid UTF-8,
 no NUL bytes, no control characters other than newlines and tabs, and no
 terminal escape sequences. The controller checks them again, and stores them
 apart from the report's other changes, so a diagnostic it can't store never
-fails a report. Each console tail is delivered once: it goes with the next
+fails a report. Each error and console tail is delivered once: it goes with the next
 report that has room for it in the diagnostics budget, until a report that
-includes it is accepted, and later reports leave it out.
+includes it is accepted, and later reports leave it out. The agent stops
+reporting a microVM listed in `done` only once both are delivered.
 
 If a report is lost, the next one, 10 seconds later, says everything again.
 
@@ -392,7 +396,7 @@ might return, is retried like a network error.
 | `409 run_superseded` | A newer run connected as this server: another process, or another machine with a copy of this state directory. The agent stops its microVMs and exits without restarting, so two machines sharing an identity stop rather than take turns. The controller shows the problem on the server's page. |
 | `409 reconnect_required` | Sends connect again with the same run. Nothing is stopped. |
 | `413` | Sends its next report without diagnostics. |
-| `429` | Waits as `Retry-After` says. |
+| `429` | Waits as `Retry-After` says, for that request and the ones like it: a change doesn't hurry the next report. |
 | `403 join_refused` or `409 name_taken` on join | The join token is unknown, expired or used up, or another server has the name. The agent exits with the error; a retry can't fix either ([Joining](#joining)). |
 | `426 version_unsupported` on connect | The controller doesn't support this agent's version; the message says which ones it does. The agent retries every minute, so upgrading either side fixes it. |
 
