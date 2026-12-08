@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,10 +54,10 @@ type agentServer struct {
 
 	// firecracker and images are what every assignments answer carries.
 	firecracker func() string
-	images      func(server db.Server) []agentapi.ImageSpec
+	images      func(ctx context.Context, server db.Server) ([]agentapi.ImageSpec, error)
 
-	// reports handles an accepted report: the fleet's work.
-	reports func(ctx context.Context, server db.Server, st agentapi.Status) (agentapi.StatusResponse, error)
+	// fleet applies accepted reports.
+	fleet *fleet
 
 	joinLimit, reportLimit *limiter
 
@@ -95,20 +96,40 @@ type serverState struct {
 	// poll is closed to end the server's waiting long poll when a new one
 	// arrives.
 	poll chan struct{}
+	// gen goes up whenever latest changes: a new report published or a new
+	// run. A placement made from an older generation is dropped.
+	gen uint64
+	// latest is the last report applied from this run, which the
+	// scheduler places by: the database's copy is written less often.
+	latest *latestReport
+}
+
+// latestReport is what a server last reported about itself, and whether
+// that report refused a runner, which holds the server until the next one.
+// They're published together, so the scheduler never pairs one report's
+// figures with another's hold.
+type latestReport struct {
+	host   agentapi.Host
+	images []agentapi.ImageStatus
+	at     time.Time
+	held   bool
+	gen    uint64
 }
 
 func newAgentServer(st *store.Store, logger *slog.Logger) *agentServer {
 	id := make([]byte, 8)
 	rand.Read(id)
-	return &agentServer{
+	s := &agentServer{
 		store: st, notify: newNotifier(), jit: newJITCache(), logger: logger,
 		instance: hex.EncodeToString(id), now: time.Now,
 		firecracker: func() string { return "" },
-		images:      func(db.Server) []agentapi.ImageSpec { return nil },
+		images:      func(context.Context, db.Server) ([]agentapi.ImageSpec, error) { return []agentapi.ImageSpec{}, nil },
 		servers:     map[string]*serverState{},
 		joinLimit:   newLimiter(joinRate, joinBurst, limiterKeys),
 		reportLimit: newLimiter(reportRate, reportBurst, limiterKeys),
 	}
+	newFleet(s)
+	return s
 }
 
 // ensureRevision makes sure the revision counter is at least 1, so a full
@@ -388,6 +409,8 @@ func (st *serverState) reset(run agentapi.Run, renewed time.Time) {
 	st.accepted, st.applied = 0, 0
 	st.renewed, st.touched, st.wrote = renewed, time.Time{}, time.Time{}
 	st.lastFacts = ""
+	st.latest = nil
+	st.gen++
 }
 
 func (s *agentServer) connect(w http.ResponseWriter, r *http.Request) {
@@ -443,11 +466,19 @@ func (s *agentServer) connect(w http.ResponseWriter, r *http.Request) {
 				// registration is cleaned up rather than handed to the
 				// new run.
 				if rn.Phase == "registering" {
-					_, err = q.StopRegisteringRunner(ctx, db.StopRegisteringRunnerParams{EndReason: "agent-restarted", Now: now, Revision: rev, Name: rn.Name})
+					_, err = q.StopRegisteringRunner(ctx, db.StopRegisteringRunnerParams{EndReason: endAgentRestarted, Now: now, Revision: rev, Name: rn.Name})
 				} else {
-					_, err = q.StopRunner(ctx, db.StopRunnerParams{EndReason: "agent-restarted", Now: now, Revision: rev, Name: rn.Name})
+					_, err = q.StopRunner(ctx, db.StopRunnerParams{EndReason: endAgentRestarted, Now: now, Revision: rev, Name: rn.Name})
 				}
 				if err != nil {
+					return err
+				}
+				// Their microVMs are gone, so their room is free, and those
+				// with no registration left end here.
+				if _, err := q.MarkVMGone(ctx, db.MarkVMGoneParams{Now: now, Name: rn.Name}); err != nil {
+					return err
+				}
+				if _, err := q.TerminateRunner(ctx, db.TerminateRunnerParams{Now: now, Revision: rev, Name: rn.Name}); err != nil {
 					return err
 				}
 				stopped = append(stopped, rn.Name)
@@ -577,10 +608,14 @@ func (s *agentServer) answer(ctx context.Context, server db.Server, since int64)
 	if err != nil {
 		return agentapi.Assignments{}, err
 	}
+	images, err := s.images(ctx, server)
+	if err != nil {
+		return agentapi.Assignments{}, err
+	}
 	now := s.now()
 	out := agentapi.Assignments{
 		Revision: rev, Full: since == 0, Runners: make([]agentapi.Assignment, 0, len(rows)),
-		Firecracker: agentapi.FirecrackerSpec{Version: s.firecracker()}, Images: s.images(server),
+		Firecracker: agentapi.FirecrackerSpec{Version: s.firecracker()}, Images: images,
 	}
 	for _, rn := range rows {
 		a := agentapi.Assignment{
@@ -698,43 +733,23 @@ func (s *agentServer) status(w http.ResponseWriter, r *http.Request) {
 		st.wrote, st.lastFacts = now, facts
 		s.mu.Unlock()
 	}
-	resp, err := s.handleReport(ctx, server, report)
+	result, err := s.fleet.report(ctx, server, report)
 	if err != nil {
 		s.unavailable(w, "status", err)
 		return
 	}
-	writeJSON(w, resp)
-}
-
-// handleReport turns a report's microVMs into runner changes. Without a
-// fleet, it only says which ended microVMs the controller is done with,
-// and asks for a resync when one it doesn't expect is running.
-func (s *agentServer) handleReport(ctx context.Context, server db.Server, st agentapi.Status) (agentapi.StatusResponse, error) {
-	if s.reports != nil {
-		return s.reports(ctx, server, st)
-	}
-	// One query, whatever the report holds: the runners the controller
-	// expects on this server. Any other microVM is one it doesn't know,
-	// has terminated, or placed elsewhere.
-	runners, err := s.store.Read.ListServerRunners(ctx, &server.ID)
-	if err != nil {
-		return agentapi.StatusResponse{}, err
-	}
-	expected := make(map[string]bool, len(runners))
-	for _, rn := range runners {
-		expected[rn.Name] = true
-	}
-	resp := agentapi.StatusResponse{Done: []string{}}
-	for _, m := range st.MicroVMs {
-		switch {
-		case expected[m.Name]:
-		case agentapi.Over(m.State):
-			resp.Done = append(resp.Done, m.Name)
-		default:
-			resp.Resync = true
+	// Published once applied: the report's figures and its hold together.
+	s.mu.Lock()
+	st.gen++
+	st.latest = &latestReport{host: host, images: images, at: now, held: result.refused, gen: st.gen}
+	s.mu.Unlock()
+	if s.fleet.wake != nil {
+		for _, name := range result.woken {
+			s.fleet.wake(name)
 		}
 	}
-	return resp, nil
+	resp := result.resp
+	writeJSON(w, resp)
 }
 
 // leaseRenewed is when a server's lease was last renewed, if it has one.
@@ -746,6 +761,45 @@ func (s *agentServer) leaseRenewed(serverID string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return st.renewed, true
+}
+
+// latest returns the last report applied from a server's current run.
+func (s *agentServer) latest(serverID string) (latestReport, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.servers[serverID]
+	if !ok || st.latest == nil {
+		return latestReport{}, false
+	}
+	return *st.latest, true
+}
+
+// generation is a server's current generation: see serverState.gen.
+func (s *agentServer) generation(serverID string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st, ok := s.servers[serverID]; ok {
+		return st.gen
+	}
+	return 0
+}
+
+// lockServers takes the apply locks of servers, in order, so a placement
+// can be checked and written while no report is applied and no run
+// connects on them.
+func (s *agentServer) lockServers(ids []string) (unlock func()) {
+	ids = slices.Sorted(slices.Values(ids))
+	ids = slices.Compact(ids)
+	states := make([]*serverState, len(ids))
+	for i, id := range ids {
+		states[i] = s.state(id)
+		states[i].apply.Lock()
+	}
+	return func() {
+		for i := len(states) - 1; i >= 0; i-- {
+			states[i].apply.Unlock()
+		}
+	}
 }
 
 // shutdown ends every waiting poll at once, so a restart doesn't wait for
