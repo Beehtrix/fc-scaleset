@@ -591,3 +591,70 @@ func TestImagesForKeepARegisteringRunnersImage(t *testing.T) {
 		t.Fatalf("the registering runner's image was dropped: %+v", got)
 	}
 }
+
+func TestADiskLoweredBelowTheImageMakesAScaleSetUnschedulable(t *testing.T) {
+	h := newSchedHarness(t, "spread")
+	h.scaleSet("linux", nil, "sha256:1")
+	h.tx(func(q *db.Queries, _ int64) error {
+		return q.SetScaleSetImage(context.Background(), db.SetScaleSetImageParams{ImageDigest: "sha256:1", ImageRootfsBytes: 21 << 30, RecentDigests: `["sha256:1"]`, Name: "linux"})
+	})
+	h.server("fsn1-01", roomy(), "sha256:1")
+	h.pending("linux", "fc-1", 4096)
+	h.pass()
+	if why := h.s.reason("fc-1"); !strings.Contains(why, "bigger than its 20 GiB disk") {
+		t.Fatalf("reason %q", why)
+	}
+}
+
+func TestImagesForSkipAnImageTooBigForItsDisk(t *testing.T) {
+	ctx := context.Background()
+	for name, state := range map[string]func(q *db.Queries) error{
+		"active": func(*db.Queries) error { return nil },
+		"paused": func(q *db.Queries) error {
+			_, err := q.SetScaleSetPaused(ctx, db.SetScaleSetPausedParams{Paused: 1, Name: "linux"})
+			return err
+		},
+		"removed": func(q *db.Queries) error {
+			_, err := q.MarkScaleSetRemoved(ctx, db.MarkScaleSetRemovedParams{Now: 1, Name: "linux"})
+			return err
+		},
+	} {
+		h := newSchedHarness(t, "spread")
+		h.scaleSet("linux", nil, "sha256:1")
+		h.tx(func(q *db.Queries, _ int64) error {
+			if err := q.SetScaleSetImage(ctx, db.SetScaleSetImageParams{ImageDigest: "sha256:1", ImageRootfsBytes: 21 << 30, RecentDigests: `["sha256:1"]`, Name: "linux"}); err != nil {
+				return err
+			}
+			return state(q)
+		})
+		a, _ := h.server("fsn1-01", roomy())
+		server, _ := h.st.Read.GetServer(ctx, a.id)
+		got, err := h.s.imagesFor(ctx, server)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("%s: agents asked to prepare an image that can't fit: %+v, %v", name, got, err)
+		}
+	}
+}
+
+func TestAnAcceptedImageKeepsItsRepository(t *testing.T) {
+	h := newSchedHarness(t, "spread")
+	moved := "ghcr.io/acme/new-images"
+	// Accepted under repo, then the configuration moves to another
+	// repository whose image is rejected: the scale set keeps running the
+	// accepted one, under the repository it came from.
+	h.scaleSet("linux", func(c *ScaleSetConfig) { c.Image = moved + ":latest" }, "sha256:1")
+	h.tx(func(q *db.Queries, _ int64) error {
+		return q.SetScaleSetImage(context.Background(), db.SetScaleSetImageParams{ImageDigest: "sha256:1", RecentDigests: `["` + repo + `@sha256:1"]`, Name: "linux"})
+	})
+	a, _ := h.server("fsn1-01", roomy(), "sha256:1")
+	server, _ := h.st.Read.GetServer(context.Background(), a.id)
+	got, err := h.s.imagesFor(context.Background(), server)
+	if err != nil || len(got) != 1 || got[0].Reference != repo+"@sha256:1" {
+		t.Fatalf("images %+v, %v", got, err)
+	}
+	h.pending("linux", "fc-1", 4096)
+	h.pass()
+	if _, image := h.placedOn("fc-1"); image != repo+"@sha256:1" {
+		t.Fatalf("placed with %q", image)
+	}
+}

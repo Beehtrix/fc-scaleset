@@ -113,10 +113,15 @@ func (s *scheduler) reason(runner string) string {
 type scaleSetView struct {
 	name   string
 	config ScaleSetConfig
-	// digests are the current digest first, then earlier ones, newest
-	// first.
-	digests []string
-	usable  string // why the scale set can't be placed, or ""
+	// refs are the current image first, then earlier ones, newest first,
+	// each as the full reference it was accepted under: the configured
+	// repository can change since.
+	refs   []string
+	usable string // why the scale set can't be placed, or ""
+	// tooBig is set when the current image's root file system doesn't fit
+	// the scale set's disk, and removed when the scale set left the
+	// configuration: agents aren't asked to prepare its images either way.
+	tooBig, removed bool
 }
 
 // serverView is a server and the room its runners hold.
@@ -158,14 +163,26 @@ func scaleSetViews(ctx context.Context, q *db.Queries) ([]scaleSetView, error) {
 		}
 		var recent []string
 		_ = json.Unmarshal([]byte(row.RecentDigests), &recent)
-		if row.ImageDigest != "" {
-			v.digests = append(v.digests, row.ImageDigest)
+		// A bare digest is under the configured repository.
+		full := func(d string) string {
+			if strings.Contains(d, "@") {
+				return d
+			}
+			if repo := repositoryOf(v.config.Image); repo != "" {
+				return repo + "@" + d
+			}
+			return ""
+		}
+		if row.ImageDigest != "" && (len(recent) == 0 || digestOf(full(recent[0])) != row.ImageDigest) {
+			recent = append([]string{row.ImageDigest}, recent...)
 		}
 		for _, d := range recent {
-			if !slices.Contains(v.digests, d) {
-				v.digests = append(v.digests, d)
+			if ref := full(d); ref != "" && !slices.ContainsFunc(v.refs, func(r string) bool { return digestOf(r) == digestOf(ref) }) {
+				v.refs = append(v.refs, ref)
 			}
 		}
+		v.tooBig = row.ImageRootfsBytes > int64(v.config.DiskGiB)<<30
+		v.removed = row.RemovedAt != nil
 		switch {
 		case v.usable != "":
 		case row.RemovedAt != nil:
@@ -174,6 +191,8 @@ func scaleSetViews(ctx context.Context, q *db.Queries) ([]scaleSetView, error) {
 			v.usable = "it's paused"
 		case row.ImageDigest == "":
 			v.usable = "its image hasn't passed the image check yet"
+		case v.tooBig:
+			v.usable = fmt.Sprintf("its image's root file system (%d bytes) is bigger than its %d GiB disk", row.ImageRootfsBytes, v.config.DiskGiB)
 		}
 		out = append(out, v)
 	}
@@ -197,15 +216,30 @@ func (sv *serverView) fits(cfg ScaleSetConfig) bool {
 	return true
 }
 
-// readyDigest is the digest a server would run a scale set's runner with:
-// the current one if it's ready there, else the newest earlier one that is.
-func (sv *serverView) readyDigest(ss scaleSetView, diskGiB int) string {
-	for _, d := range ss.digests {
-		if sv.ready[imageKey(d, diskGiB)] {
-			return d
+// readyRef is the image a server would run a scale set's runner with: the
+// current one if it's ready there, else the newest earlier one that is.
+func (sv *serverView) readyRef(ss scaleSetView, diskGiB int) string {
+	for _, ref := range ss.refs {
+		if sv.ready[imageKey(digestOf(ref), diskGiB)] {
+			return ref
 		}
 	}
 	return ""
+}
+
+// repositoryOf is an image reference's registry and repository.
+func repositoryOf(image string) string {
+	ref, err := registry.ParseReference(image)
+	if err != nil {
+		return ""
+	}
+	return ref.Registry + "/" + ref.Repository
+}
+
+// digestOf is the digest a full reference names.
+func digestOf(ref string) string {
+	_, d, _ := strings.Cut(ref, "@")
+	return d
 }
 
 func (s *scheduler) serverViews(ctx context.Context) ([]*serverView, error) {
@@ -458,8 +492,8 @@ func (s *scheduler) choose(rn db.Runner, ss scaleSetView, servers []*serverView)
 			fail(2, "no ready server with its server labels"+labelsText(ss.config.ServerLabels))
 			continue
 		}
-		digest := sv.readyDigest(ss, disk)
-		if digest == "" {
+		ready := sv.readyRef(ss, disk)
+		if ready == "" {
 			fail(3, fmt.Sprintf("its image isn't ready at %d GiB on any server it can use", disk))
 			continue
 		}
@@ -475,12 +509,7 @@ func (s *scheduler) choose(rn db.Runner, ss scaleSetView, servers []*serverView)
 			fail(5, "every server it can use is busy launching microVMs")
 			continue
 		}
-		ref, err := registry.ParseReference(ss.config.Image)
-		if err != nil {
-			fail(3, "its image reference doesn't parse")
-			continue
-		}
-		images[sv] = ref.Registry + "/" + ref.Repository + "@" + digest
+		images[sv] = ready
 		candidates = append(candidates, sv)
 	}
 	if len(candidates) == 0 {
@@ -536,18 +565,13 @@ func (s *scheduler) imagesFor(ctx context.Context, server db.Server) ([]agentapi
 		sizes[ref][disk] = true
 	}
 	for _, ss := range scaleSets {
-		if len(ss.digests) == 0 || ss.config.Image == "" || !sv.fits(ss.config) {
+		if len(ss.refs) == 0 || ss.tooBig || ss.removed || !sv.fits(ss.config) {
 			continue
 		}
-		ref, err := registry.ParseReference(ss.config.Image)
-		if err != nil {
-			continue
-		}
-		repo := ref.Registry + "/" + ref.Repository + "@"
 		disk := ss.config.DiskGiB
-		add(repo+ss.digests[0], disk)
-		if d := sv.readyDigest(ss, disk); d != "" && d != ss.digests[0] {
-			add(repo+d, disk)
+		add(ss.refs[0], disk)
+		if ref := sv.readyRef(ss, disk); ref != "" && ref != ss.refs[0] {
+			add(ref, disk)
 		}
 	}
 	// And whatever the server's runners were placed with: one still
