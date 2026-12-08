@@ -106,7 +106,10 @@ func TestConfigErrors(t *testing.T) {
 		assert.ErrorContains(t, err, want, extra)
 	}
 
-	_, err := ParseConfig([]byte(minimal + "name: other\n"))
+	_, err := ParseConfig([]byte(minimal + "---\nnetwork: {allow: [10.0.0.1]}\n"))
+	assert.ErrorContains(t, err, "single YAML document")
+
+	_, err = ParseConfig([]byte(minimal + "name: other\n"))
 	assert.ErrorContains(t, err, `"name" already defined`)
 
 	_, err = ParseConfig([]byte("name: Bad Name\ncontroller: http://x\n"))

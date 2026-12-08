@@ -109,6 +109,44 @@ func TestJoinRetriesALostAnswer(t *testing.T) {
 	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second}, a.sleeps)
 }
 
+func TestJoinRetriesAnAnswerWithoutAServerID(t *testing.T) {
+	f := newFakeController(t)
+	a := newTestAgent(t, f, "a1")
+	a.writeJoinToken(t, f.newJoinToken(1, nil))
+	f.emptyAnswers = 1
+	id, err := a.Join(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "srv-a1", id.ServerID)
+	assert.Equal(t, []time.Duration{time.Second}, a.sleeps)
+}
+
+func TestConnectStopsAtTheWrongCertificate(t *testing.T) {
+	f := newFakeController(t)
+	a := newTestAgent(t, f, "a1")
+	a.writeJoinToken(t, f.newJoinToken(1, nil))
+	id, err := a.Join(context.Background())
+	require.NoError(t, err)
+	// The controller was set up again with a new CA.
+	other, err := pki.NewCA("another controller", time.Now(), time.Hour)
+	require.NoError(t, err)
+	id.CA = other.Cert.Raw
+	_, err = a.Connect(context.Background(), id)
+	assert.ErrorContains(t, err, "certificate")
+	assert.Empty(t, a.sleeps, "not retried")
+}
+
+func TestStateDirectoriesAreCreated(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "a", "b", "c")
+	require.NoError(t, mkdirAllSynced(dir, 0o700))
+	assert.Equal(t, os.FileMode(0o700), mode(t, dir))
+	assert.Equal(t, os.FileMode(0o755), mode(t, filepath.Join(base, "a")))
+	require.NoError(t, mkdirAllSynced(dir, 0o700), "again is fine")
+	file := filepath.Join(base, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	assert.ErrorContains(t, mkdirAllSynced(filepath.Join(file, "x"), 0o700), "isn't a directory")
+}
+
 func TestJoinResumesAfterACrash(t *testing.T) {
 	f := newFakeController(t)
 	tok := f.newJoinToken(1, nil)

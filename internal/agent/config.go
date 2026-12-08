@@ -138,6 +138,11 @@ func ParseConfig(raw []byte) (*Config, error) {
 	if err := dec.Decode(&c); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("failed to parse the agent's configuration: %w", err)
 	}
+	// Settings in a second document would look applied but be ignored.
+	var more any
+	if err := dec.Decode(&more); !errors.Is(err, io.EOF) {
+		return nil, errors.New("the agent's configuration must be a single YAML document")
+	}
 	if c.Name == "" {
 		host, err := os.Hostname()
 		if err != nil {

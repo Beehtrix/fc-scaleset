@@ -109,13 +109,12 @@ func (a *Agent) Join(ctx context.Context) (*Identity, error) {
 	var resp agentapi.JoinResponse
 	err = a.retry(ctx, "join", func() error {
 		resp, err = client.Join(ctx, req)
+		if err == nil && resp.ServerID == "" {
+			// Not the controller's answer: a proxy's, say.
+			return errors.New("the answer to join had no server ID")
+		}
 		return err
-	}, func(err error) bool {
-		// A controller whose certificate doesn't chain to the join token's
-		// CA is the wrong controller, or the wrong token: a retry can't fix it.
-		var verify *tls.CertificateVerificationError
-		return !agentapi.Retryable(err) || errors.As(err, &verify)
-	})
+	}, unfixable)
 	switch {
 	case agentapi.HasCode(err, agentapi.CodeJoinRefused):
 		return nil, fmt.Errorf("the controller refused the join token, which may have expired, been used up or been deleted; make a new one with \"fc-scaleset ctl join-token create\": %w", err)
@@ -123,8 +122,6 @@ func (a *Agent) Join(ctx context.Context) (*Identity, error) {
 		return nil, fmt.Errorf("a server named %q is already on the controller; delete it there with \"fc-scaleset ctl server delete\", or set another name in the agent's configuration: %w", a.cfg.Name, err)
 	case err != nil:
 		return nil, fmt.Errorf("failed to join the controller: %w", err)
-	case resp.ServerID == "":
-		return nil, errors.New("failed to join the controller: its answer had no server ID")
 	}
 	id.ServerID, id.Labels = resp.ServerID, resp.Labels
 	if err := saveIdentity(dir, id); err != nil {
@@ -161,7 +158,7 @@ func (a *Agent) Connect(ctx context.Context, id *Identity) (*Session, error) {
 	err = a.retry(ctx, "connect", func() error {
 		resp, controller, err = client.Connect(ctx, agentapi.ConnectRequest{AgentVersion: a.version})
 		return err
-	}, func(err error) bool { return !agentapi.Retryable(err) })
+	}, unfixable)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to the controller: %w", err)
 	}
@@ -175,6 +172,16 @@ func (a *Agent) Connect(ctx context.Context, id *Identity) (*Session, error) {
 	}
 	a.logger.Info("connected to the controller", "server", resp.Server, "run", run.String(), "controller", controller)
 	return s, nil
+}
+
+// unfixable reports whether a retry can't fix an error from joining or
+// connecting: one the controller says is final, or a certificate that
+// doesn't chain to the CA the agent trusts, which means the wrong
+// controller or the wrong token. Nothing runs yet, so the agent stops and
+// says so.
+func unfixable(err error) bool {
+	var verify *tls.CertificateVerificationError
+	return !agentapi.Retryable(err) || errors.As(err, &verify)
 }
 
 func clamp(d, def, lo, hi time.Duration) time.Duration {

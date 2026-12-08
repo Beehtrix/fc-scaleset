@@ -35,6 +35,9 @@ type fakeController struct {
 	// loseAnswers is how many more join or connect answers to lose after
 	// the change is made, as if the network dropped them.
 	loseAnswers int
+	// emptyAnswers is how many more joins get an empty 200, as from a
+	// proxy, before the controller sees them.
+	emptyAnswers int
 }
 
 type fakeJoinToken struct {
@@ -107,6 +110,12 @@ func (f *fakeController) join(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.joins++
+	if f.emptyAnswers > 0 {
+		f.emptyAnswers--
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{}"))
+		return
+	}
 	var req agentapi.JoinRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, agentapi.MaxJoinBytes)).Decode(&req); err != nil {
 		agentapi.WriteError(w, http.StatusBadRequest, agentapi.CodeBadRequest, err.Error(), 0)

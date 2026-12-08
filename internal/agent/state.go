@@ -50,7 +50,7 @@ func (id *Identity) Joined() bool { return id.ServerID != "" }
 // lockStateDir creates the state directory and takes its lock, held until
 // the file is closed, so two agents can't share it.
 func lockStateDir(stateDir string) (*os.File, error) {
-	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+	if err := mkdirAllSynced(stateDir, 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create the state directory: %w", err)
 	}
 	path := filepath.Join(stateDir, lockFileName)
@@ -75,7 +75,7 @@ func lockStateDir(stateDir string) (*os.File, error) {
 // agentDir is <stateDir>/agent, which only root can enter.
 func agentDir(stateDir string) (string, error) {
 	dir := filepath.Join(stateDir, agentDirName)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := mkdirAllSynced(dir, 0o700); err != nil {
 		return "", fmt.Errorf("failed to create %s: %w", dir, err)
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
@@ -161,6 +161,32 @@ func writeFileSynced(path string, data []byte) error {
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
+	return syncDir(dir)
+}
+
+// mkdirAllSynced is os.MkdirAll that also syncs the parent of every
+// directory it creates, so the new entries survive a power loss: the
+// identity saved in them must, once the controller has its token's hash.
+func mkdirAllSynced(path string, mode os.FileMode) error {
+	path = filepath.Clean(path)
+	if info, err := os.Stat(path); err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("%s isn't a directory", path)
+		}
+		return nil
+	}
+	if parent := filepath.Dir(path); parent != path {
+		if err := mkdirAllSynced(parent, 0o755); err != nil {
+			return err
+		}
+	}
+	if err := os.Mkdir(path, mode); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err
