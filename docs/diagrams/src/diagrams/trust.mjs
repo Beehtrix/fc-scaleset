@@ -4,7 +4,7 @@ export const meta = {
   width: 1280,
   height: 790,
   title: 'Trust boundaries and where secrets live',
-  description: 'The controller host holds the GitHub credentials, the UI password hash and, in memory, JIT configs while each runner is starting; its database holds the CA key, hashes and history, so its backups are secret. Each server holds its own server token and the CA certificate, and JIT configs for its own runners in memory. A microVM holds its own JIT config in MMDS until its runner is listening, and can\'t reach the host, other microVMs, private ranges or the controller, or send from another address. Agents reach the controller over TLS 1.3 with a pinned CA, a server token and a numbered run; you reach the UI with a password and a session cookie.',
+  description: 'The controller host holds the GitHub credentials, the UI password hash and, in memory, JIT configs while each runner is starting; its database holds the CA key, hashes and history, so its backups are secret. Each server holds its own server token and the CA certificate, and JIT configs for its own runners in memory. A microVM holds its own JIT config in MMDS until its runner is listening, and can\'t reach the host, other microVMs, the controller, or private addresses its server doesn\'t allow, or send from another address. Agents reach the controller over TLS 1.3 with a pinned CA, a server token and a numbered run; you reach the UI with a password and a session cookie.',
 };
 
 function lock(d, x, y, c = 'ink') {
@@ -36,7 +36,7 @@ export default function (d) {
   d.group({ x: 650, y: 240, w: 600, h: 520, label: 'each server' });
   const agent = d.box({ x: 680, y: 276, w: 200, h: 72, color: 'green', label: 'agent', sub: 'root', size: 20 });
   d.box({
-    x: 680, y: 370, w: 540, h: 170, color: 'white', radius: 12, label: 'holds', size: 18, labelY: 392,
+    x: 680, y: 370, w: 540, h: 158, color: 'white', radius: 12, label: 'holds', size: 18, labelY: 392,
     items: [
       '\u2022 its own server token, and the CA certificate (mode 0600)',
       '\u2022 JIT configs of its own runners, in memory',
@@ -45,18 +45,19 @@ export default function (d) {
       '   credentials, register runners or claim labels',
     ],
   });
-  d.group({ x: 680, y: 566, w: 540, h: 176, label: 'each microVM', color: 'teal' });
-  d.text(700, 604, '\u2022 its JIT config, in MMDS until its runner is listening', { size: 16, anchor: 'start' });
-  d.text(700, 632, '\u2022 Firecracker, jailer\'s chroot and seccomp, its own UID', { size: 16, anchor: 'start' });
-  d.text(700, 660, '\u2022 can\'t reach the host, other microVMs, private ranges,', { size: 16, anchor: 'start' });
-  d.text(700, 688, '   the controller or port 25, or send from another address', { size: 16, anchor: 'start' });
-  d.text(700, 716, '\u2022 a job has passwordless sudo: the microVM is the boundary', { size: 16, anchor: 'start' });
+  d.group({ x: 680, y: 550, w: 540, h: 198, label: 'each microVM', color: 'teal' });
+  d.text(700, 586, '\u2022 its JIT config, in MMDS until its runner is listening', { size: 16, anchor: 'start' });
+  d.text(700, 613, '\u2022 Firecracker, jailer\'s chroot and seccomp, its own UID', { size: 16, anchor: 'start' });
+  d.text(700, 640, '\u2022 can\'t reach the host, other microVMs, the controller or', { size: 16, anchor: 'start' });
+  d.text(700, 667, '   port 25, or private addresses its server doesn\'t allow', { size: 16, anchor: 'start' });
+  d.text(700, 694, '\u2022 can only send from its own address', { size: 16, anchor: 'start' });
+  d.text(700, 721, '\u2022 a job has passwordless sudo: the microVM is the boundary', { size: 16, anchor: 'start' });
 
   d.arrow(ctl, gh, { fromSide: 'top', fromT: 0.5, toSide: 'left', toT: 0.6, via: [{ x: 180, y: 162 }], head: 'both', label: 'HTTPS, App or token', labelAt: 0.25, labelDx: 82, labelDy: 0 });
   lock(d, 180, 222);
   d.arrow(agent, ctl, { label: 'TLS 1.3, pinned CA,\nserver token, run', labelDy: -26 });
   lock(d, 625, 312, 'green');
-  d.arrow({ x: 1150, y: 560 }, gh, { toSide: 'right', toT: 0.6, via: [{ x: 1150, y: 162 }], dashed: true, color: 'violet', label: 'its runner only', labelAt: 0.35, labelDx: 56, labelDy: 0 });
+  d.arrow({ x: 1150, y: 544 }, gh, { toSide: 'right', toT: 0.6, via: [{ x: 1150, y: 162 }], dashed: true, color: 'violet', label: 'its runner only', labelAt: 0.35, labelDx: 56, labelDy: 0 });
 
   const you = d.browser({ x: 60, y: 668, w: 170, h: 90, label: 'you' });
   d.arrow(you, { x: 300, y: 632 }, { fromSide: 'right', fromT: 0.4, via: [{ x: 300, y: 704 }], label: 'password, HttpOnly cookie,\nTLS unless on loopback', labelAt: 0.1, labelDx: 92, labelDy: 0, labelAnchor: 'start' });

@@ -128,11 +128,11 @@ web/
 |---|---|
 | Overview | A health banner ("Healthy", or the problems, each linking to where it is); servers ready of total; runners busy, idle and pending; jobs running and waiting; the fleet's vCPUs and memory, used and free; runners and jobs over the last 24 hours; the latest events |
 | Servers | A table: status (ready, not ready, lost, cordoned, draining), labels, microVMs, vCPU and memory bars, free disk, load, agent and Firecracker versions, last report |
-| Server | Facts and checks, images and their state, the runners on it, charts of CPU, memory, disk and microVMs, its events |
+| Server | Facts and checks, its guests' DNS servers and allowed addresses, images and their state, the runners on it, charts of CPU, memory, disk and microVMs, its events |
 | Scale sets | A table: GitHub URL and runner group, labels, state (listening, backing off, held, paused, draining), min and max, runners by phase, assigned jobs, image, breakers open |
-| Scale set | Config as loaded, the listener's state and last error, GitHub's statistics, image digest and rollout (servers ready of total), runners, job stats, charts, events |
+| Scale set | Config as loaded, the listener's state and last error, GitHub's statistics, image digest with its version and source, rollout (servers ready of total), runners, job stats, charts, events |
 | Runners, runner | Filterable list; one runner's timeline from `pending` to `terminated`, its server and job, and the console tail if it failed |
-| Jobs | Repository, workflow, job, result, waited, ran, runner and server, with filters; each links to its workflow run on GitHub |
+| Jobs | Repository, workflow, job, result, waited, ran, runner and server, with filters; each links to its workflow run on the GitHub it ran on (github.com, GHE.com or GHES) |
 | Events | Everything above, newest first, filterable by severity and object |
 
 ### Health
@@ -144,7 +144,8 @@ each problem:
   breaker, an image that won't pull, a clock more than 5 seconds off, or a
   second machine using its identity.
 - A scale set's listener isn't running (with the error), a breaker of its
-  is open on a server, or its breakers hold it everywhere.
+  is open on a server, its breakers hold it everywhere, or a new digest of
+  its image was rejected (with the reason).
 - A runner has been `pending` for more than 5 minutes (with the reason it
   can't be placed).
 - The last config reload failed.
@@ -178,7 +179,7 @@ controller exports what they report too.
 |---|---|
 | `fcs_scale_set_desired_runners`, `fcs_scale_set_assigned_jobs` | `scale_set` |
 | `fcs_runners` | `scale_set`, `phase` |
-| `fcs_scale_set_listener_up`, `fcs_scale_set_held` (its breakers hold it everywhere) | `scale_set` |
+| `fcs_scale_set_listener_up`, `fcs_scale_set_held` (its breakers hold it everywhere), `fcs_scale_set_image_rejected` (its tag's newest digest failed the image check) | `scale_set` |
 | `fcs_jobs_completed_total` | `scale_set`, `result` |
 | `fcs_job_wait_seconds`, `fcs_job_run_seconds`, `fcs_runner_boot_seconds` (histograms) | `scale_set` |
 | `fcs_runner_ends_total` | `scale_set`, `reason` |
@@ -195,7 +196,8 @@ Plus the Go runtime and process metrics.
 
 Worth alerting on: a server not ready for 5 minutes (`fcs_server_ready`), a
 listener down for 10 minutes (`fcs_scale_set_listener_up`), a scale set held
-everywhere (`fcs_scale_set_held`), a certificate within 14 days of expiring,
+everywhere (`fcs_scale_set_held`), a new build that doesn't roll out
+(`fcs_scale_set_image_rejected`), a certificate within 14 days of expiring,
 and a failed config reload. The backup timer is a systemd unit, so a failed
 backup shows wherever you watch failed units.
 

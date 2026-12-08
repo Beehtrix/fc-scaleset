@@ -9,8 +9,8 @@ export default function (d) {
   d.text(40, 36, 'The big picture', { size: 30, anchor: 'start' });
   d.text(40, 70, 'Every connection is outbound from the servers. Only the controller needs an open port.', { size: 17, anchor: 'start', fill: '#5c636a' });
 
-  const github = d.cloud({ x: 380, y: 96, w: 400, h: 150, label: 'GitHub Actions', sub: 'scale set API, job messages' });
-  const registry = d.cloud({ x: 960, y: 40, w: 290, h: 130, label: 'Registry (GHCR)', sub: 'guest images, OCI', color: 'orange', size: 20 });
+  const github = d.cloud({ x: 380, y: 96, w: 400, h: 150, label: 'GitHub Actions', sub: 'github.com, GHE.com or GHES' });
+  const registry = d.cloud({ x: 960, y: 40, w: 290, h: 130, label: 'Image registry', sub: 'GHCR, or your own', color: 'orange', size: 20 });
 
   const ctl = d.box({
     x: 40, y: 300, w: 450, h: 250, color: 'blue', label: 'controller', sub: 'one process, no root, no KVM', size: 24,

@@ -36,6 +36,10 @@ The single process works well on one server, but it doesn't grow:
    than events, and no runner registration on GitHub can be forgotten.
 6. An optional web UI that shows servers, scale sets, runners, jobs, health
    and metrics, protected by a password.
+7. Any GitHub: github.com, GHE.com or GitHub Enterprise Server, decided by
+   each scale set's URL.
+8. Any guest image that meets the runner contract, so building your own is
+   building a Linux image, with the tools and distribution you like.
 
 ## Not in the first version
 
@@ -45,8 +49,9 @@ The single process works well on one server, but it doesn't grow:
 - MicroVMs that survive an agent restart. Drain the server first instead.
 - Managing scale sets from the UI. The config file is the source of truth;
   the UI shows state.
-- arm64 servers, and guests other than the Linux images from
-  [fc-runner-images](https://github.com/pipelineorbit/fc-runner-images).
+- arm64 servers and guests.
+- Proxy settings for guests. If jobs need a proxy, build an image with it
+  ([GHE.com and GHES](10-github-enterprise.md#proxies-and-closed-networks)).
 - Creating or deleting servers (cloud autoscaling). You add a server by
   starting an agent on it.
 - PostgreSQL. One SQLite file serves an installation of this size well, and
@@ -60,7 +65,7 @@ The single process works well on one server, but it doesn't grow:
 | **Controller** (`fc-scaleset controller`) | One per installation, as an unprivileged user, anywhere that GitHub and the servers can reach | Reads the config file. Runs one goroutine per scale set that talks to GitHub. Decides which server boots each runner. Serves the agent API, the web UI and `/metrics`. Keeps state in the database. |
 | **Agent** (`fc-scaleset agent`) | One per server, as root, needs KVM | Checks and sets up the host (Firecracker, network rules), pulls guest images, boots and stops microVMs as the controller asks, and reports what it has. Never talks to GitHub. |
 | **Database** | A SQLite file on the controller's disk | Servers, scale sets, runners, jobs, events and metric samples. |
-| **Guest image** | In each microVM | The [boot contract](https://github.com/pipelineorbit/fc-runner-images#boot-contract) of fc-runner-images, including the console line the agent reads, `fc-runner: listening`, once the runner is listening for jobs. |
+| **Guest image** | In each microVM | Any image that meets the [runner contract](09-runner-images.md): it reads its JIT config from the metadata service, prints `fc-runner: listening` on the console once the runner is listening for jobs, and reboots when the runner exits. [fc-runner-images](https://github.com/pipelineorbit/fc-runner-images) publishes Ubuntu ones. |
 | **Web UI** | In the controller, on its own listener | Optional. Shows state; it doesn't change configuration. |
 | **`fc-scaleset ctl`** | On the controller's host | Operator commands over a local socket: join tokens, cordon and drain servers, pause scale sets. |
 
@@ -127,7 +132,7 @@ same way.
 
 - **One server**: the controller and an agent on the same machine, SQLite, the
   web UI on `127.0.0.1` (reach it over SSH). This replaces today's single
-  service; see [Migration](09-migration-and-plan.md#migrating-from-the-single-service).
+  service; see [Migration](11-migration-and-plan.md#migrating-from-the-single-service).
 - **A fleet**: the controller on a small VM, or on one of the servers, with
   its SQLite file. Agents connect to its agent port. The servers still need no
   open ports.
@@ -147,6 +152,8 @@ same way.
 | Controllers | One, enforced by a lock on its state directory | Simplest, and enough: the microVMs and their jobs don't need the controller while they run. |
 | Who places runners | The controller's scheduler, which sees every server and spreads runners over them by default. Agents don't ask for work: they run what they're given, and refuse at once a runner that doesn't fit. | The fleet is used evenly, instead of by whichever agent asks first, and a server that fails fast can't take the whole queue. One writer can't double-book a server. |
 | Images | The controller resolves a tag to a digest; agents pull by digest | The whole fleet runs the same build, and a new build shows up as a visible rollout. |
+| Guest images | Any OCI artifact in a documented format whose guest meets a written, versioned runner contract | Images can be built with any tools on any distribution, and the host checks only what the contract says: the format and sizes before it pulls, one console line after it boots. See [Runner images](09-runner-images.md). |
+| Which GitHub | Each scale set's URL: github.com, a GHE.com subdomain, or a GitHub Enterprise Server | The scaleset client works out every address from the URL, so only the credentials change with it, plus, for a GHES with a private CA or on a private network, the CA and the addresses guests may reach. See [GHE.com and GHES](10-github-enterprise.md). |
 | Firecracker | The controller pins the release; agents download it and check it against hashes they're built with | One version across the fleet, no setup script to rerun on each server when it changes, and a controller can't make servers run a binary of its choosing. |
 | Failures | Counted against the server, or the scale set on that server, with breakers that back off | A broken image stops its scale set, a broken server stops itself, and neither stops everything, as three failed runners do today. |
 | Agent restarts | Stop every microVM, as the service does today | Simple and safe. `ctl drain` empties a server before maintenance. |

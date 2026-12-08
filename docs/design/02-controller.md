@@ -64,14 +64,17 @@ retention:                    # how long history is kept
   events: 14d
   samples: 14d
 
-github:                       # credentials, referenced by name
+github:                       # credentials, referenced by name; each entry serves one GitHub
   - name: acme
     app:
       clientID: Iv23xxxxxxxxxxxxxxxx
       installationID: 12345678
       privateKeyFile: /etc/fc-scaleset/acme.pem
   - name: enterprise
-    tokenFile: /etc/fc-scaleset/enterprise.token   # a classic token, for an enterprise scale set
+    tokenFile: /etc/fc-scaleset/enterprise.token   # a personal access token; an enterprise scale set needs a classic one
+  - name: ghes                # a GitHub Enterprise Server: its scale sets' URLs are on its host
+    tokenFile: /etc/fc-scaleset/ghes.token
+    caFile: /etc/fc-scaleset/ghes-ca.pem   # only if its certificate comes from a private CA
 
 defaults:                     # for every scale set that doesn't set them
   image: ghcr.io/pipelineorbit/fc-runner-images/ubuntu-24.04:latest
@@ -83,7 +86,7 @@ defaults:                     # for every scale set that doesn't set them
 
 scaleSets:
   - name: firecracker         # unique here; also the name on GitHub unless scaleSetName says otherwise
-    url: https://github.com/acme
+    url: https://github.com/acme   # or on GHE.com or a GitHub Enterprise Server
     github: acme
     runnerGroup: firecracker
     maxRunners: 20
@@ -102,8 +105,12 @@ scaleSets:
 ```
 
 The scale set fields are today's flags (see
-[Migration](09-migration-and-plan.md#migrating-from-the-single-service)), plus
-`github` and `serverLabels`. Durations accept `s`, `m`, `h` and `d`.
+[Migration](11-migration-and-plan.md#migrating-from-the-single-service)), plus
+`github` and `serverLabels`. Durations accept `s`, `m`, `h` and `d`. A scale
+set's `url` decides which GitHub it's on, github.com, GHE.com or a GitHub
+Enterprise Server, and `image` can name any image that meets the runner
+contract ([GHE.com and GHES](10-github-enterprise.md),
+[Runner images](09-runner-images.md)).
 
 Rules:
 
@@ -113,6 +120,11 @@ Rules:
   same scale set on GitHub, `minRunners <= maxRunners`, and a
   `firecracker.version` this build knows the SHA-256 of
   ([Agent](03-agent.md#firecracker)).
+- Every scale set that names a `github` entry is on the same GitHub (scheme
+  and host), since credentials only work on the GitHub that issued them. An
+  entry's `caFile` holds PEM certificates and nothing else, 16 KiB at most,
+  so it fits in a guest's metadata next to the JIT config, within
+  Firecracker's 50 KiB.
 - A scale set's shape (vCPUs, memory, disk) must fit at least one server's
   capacity, or it's flagged in the UI as unschedulable. That isn't a config
   error, because servers come and go.
@@ -135,14 +147,15 @@ What a reload changes:
 | `labels` | GitHub keeps the labels a scale set was created with. As today, a warning lists both sets; delete and recreate the scale set to change them. |
 | `url`, `github`, `runnerGroup`, `scaleSetName` | Rejected while the scale set has runners, because cleaning them up needs the old identity. Remove it, wait for it to drain (`ctl scalesets` shows when), then add it back, or add the new one under another name. |
 | A `github` entry removed | Rejected while a scale set, a draining one included, still uses it. `ctl scaleset forget` is the way out when the credentials no longer work anyway. |
-| A credentials file's contents | The workers that use it restart. |
+| A `github` entry's credentials or `caFile`, or their files' contents | The workers that use it restart. Runners booted from then on get the new certificates. |
 | `web.passwordFile`, `web.metricsTokenFile`, `web.trustedProxies`, and the certificate and key files of both listeners | At once. The files are read again, so a renewed certificate, a new password or a new token takes effect without a restart. A new password ends every UI session. |
 | `firecracker.version` | Agents install it and use it for new microVMs. |
 | `agents.listen`, `agents.url`, `web.listen`, adding or removing `web`, `stateDir` | Need a restart; the reload says so. |
 
 ## Scale set workers
 
-A worker starts the way `run` does today: it creates the GitHub client,
+A worker starts the way `run` does today: it creates the GitHub client
+(trusting its entry's `caFile`, if any, as well as the system's CAs),
 resolves the runner group, finds or creates the scale set (turning off runner
 self-updates), opens a message session and runs the listener. It reports each
 step in the scale set's status, which the UI shows. A scale set that's
@@ -500,9 +513,22 @@ starts, on reload, and every hour; an image given by digest
 way the service does today (`DOCKER_CONFIG`, else `~/.docker/config.json`).
 Servers need them too for a private image, since they pull it.
 
-A new digest is a rollout: the controller records an event, and the
-assignments of every server that can run the scale set list the new digest.
-Agents pull it and prepare it at the scale set's disk size.
+Before it uses a new digest, the controller reads its manifest and checks
+that it's a runner image: a contract version this build knows, a kernel and
+a root file system with their sizes declared, and a root file system no
+bigger than the scale set's `diskGiB`
+([Runner images](09-runner-images.md#how-fc-scaleset-checks-an-image)). A
+digest that fails isn't rolled out: the scale set keeps the one it has, and
+an event and the UI say why. So a tag pushed with something else, such as a
+container image, never reaches a server, and a scale set whose first digest
+fails gets no runners until it's fixed. A reload that lowers `diskGiB` below
+the current image's root file system makes the scale set unschedulable, like
+a shape no server can fit, until one of the two changes. The UI shows the
+manifest's version and source annotations with the digest.
+
+A new digest that passes is a rollout: the controller records an event, and
+the assignments of every server that can run the scale set list the new
+digest. Agents pull it and prepare it at the scale set's disk size.
 
 Until a server has the current digest ready, its assignments also list the
 newest earlier digest that server has ready, and the scheduler places the

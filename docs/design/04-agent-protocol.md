@@ -216,6 +216,12 @@ GET /agent/v1/assignments?since=1840&wait=50s
   controller's JIT cache still has it. After a controller restart it may be
   missing; the agent leaves such a runner alone
   ([Failures](07-failures.md#the-controller-restarts)).
+- `caCerts` comes with `jitConfig` when the scale set's `github` entry has a
+  `caFile`: its PEM certificates, which the agent puts in the guest's
+  metadata next to the JIT config
+  ([Runner images](09-runner-images.md#the-metadata)). They aren't secret,
+  but they're only sent while the runner is `starting`, so full lists stay
+  small.
 - `stopIn` is the seconds left until the runner's stop time, worked out when
   the controller writes the response, not when the request arrived, so a long
   poll's wait doesn't stretch it ([Agent](03-agent.md#stop-times-and-clocks)).
@@ -263,6 +269,7 @@ FCS-Run: 42.6f1c0e9a
   "agentTime": "2026-12-07T18:30:06.002Z",
   "host": {
     "os": "Ubuntu 24.04.3 LTS", "kernel": "6.8.0-88-generic", "cpus": 16, "memoryMiB": 128512,
+    "network": {"dns": ["185.12.64.1", "185.12.64.2"], "allow": []},
     "allocatable": {"vcpus": 16, "memoryMiB": 124416, "diskGiB": 1580, "microVMs": 16384, "parallelLaunches": 4},
     "usage": {"cpuPercent": 41.5, "memoryUsedMiB": 70211, "diskFreeGiB": 812, "load1": 6.2},
     "firecracker": {"version": "1.18.0", "installed": ["1.18.0"]},

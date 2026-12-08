@@ -8,7 +8,7 @@ unreachable. It never talks to GitHub.
 
 Most of it exists today. `internal/firecracker`, `internal/network` and
 `internal/image` move over with changes for several microVM sizes and images
-on one server ([Migration and plan](09-migration-and-plan.md#code-layout)
+on one server ([Migration and plan](11-migration-and-plan.md#code-layout)
 lists them), and `host.go` becomes the agent's host setup. What's new is that
 the decisions come from the controller.
 
@@ -18,7 +18,9 @@ the decisions come from the controller.
 
 `/etc/fc-scaleset/agent.yaml` holds only what's specific to the server.
 Everything about runners (images, sizes, the Firecracker release) comes from
-the controller.
+the controller. What guests may reach on the server's network (`network.dns`
+and `network.allow`) is decided here, so a controller can't open a server's
+private network to the guests it runs.
 
 ```yaml
 controller: https://ctl.example.com:8443
@@ -30,6 +32,7 @@ network:
   subnet: 172.16.0.0/16     # one /30 per microVM
   tapPrefix: fcs
   dns: [185.12.64.1, 185.12.64.2]   # default 1.1.1.1 and 8.8.8.8
+  allow: []                 # private addresses guests may reach, with a port where possible: [10.20.0.15:443]
   blockController: true     # guests can't reach the controller's addresses
 jailUIDBase: 10000
 reserved:                   # kept back for the host
@@ -86,13 +89,15 @@ given ([Controller](02-controller.md#servers)).
 
 ## Network rules
 
-The rules are today's `host/network-up` with two additions, as a template
+The rules are today's `host/network-up` with four additions, as a template
 in the agent (`fc-scaleset agent network print` shows them):
 
 - Guests reach the internet through NAT out of the uplink, so the network
   only sees the server's own MAC and IP address.
 - Guests can't reach the host, each other, private or link-local ranges, or
-  port 25. The `DOCKER-USER` exception is added when Docker runs on the host.
+  port 25. When Docker runs on the host, an exception in its `DOCKER-USER`
+  chain lets guest traffic past Docker's own forward rules, on any interface,
+  since the agent's table already decides where guests may go.
 - A guest can only send from its own address. A job has root in its
   microVM and can change the guest's address; without this rule, a forged
   source address outside the guest range would leave the uplink without NAT,
@@ -102,6 +107,9 @@ in the agent (`fc-scaleset agent network print` shows them):
   `fib saddr . iif` in nftables), so the rule needs no list of guests to
   keep up to date. Guest traffic from outside the guest range is dropped
   too, rather than sent without NAT.
+- **New:** a guest packet addressed to the host itself is dropped before any
+  address translation, in the same early chain as the source check. Without
+  that, a port Docker publishes on the host would forward it to a container.
 - **New:** guests can't reach the controller's addresses, which the agent
   resolves from the controller URL every few minutes: jobs have no business
   there. Set `network.blockController: false` if the controller shares an
@@ -109,11 +117,52 @@ in the agent (`fc-scaleset agent network print` shows them):
 - **New:** a DNS server from `network.dns` that's in a private range is
   allowed on port 53, and only there, so a resolver on the local network
   works without opening the rest of it.
+- **New:** guests can reach the entries in `network.allow`, although they're
+  in blocked ranges: a GitHub Enterprise Server on a private network, its
+  storage, a mirror
+  ([GHE.com and GHES](10-github-enterprise.md#a-private-network)). An entry
+  is an IPv4 address or prefix with an optional port, such as
+  `10.20.0.15:443`, which opens that port only (TCP and UDP); an entry
+  without one opens every port but 25. Traffic to the entries, and to
+  private DNS servers, leaves through whichever interface the host routes it
+  to, such as a private VLAN or a VPN, with NAT there as on the uplink;
+  everything else still leaves only through the uplink. An entry for
+  something that forwards traffic (a proxy, a router, a VPN gateway) opens
+  whatever that can reach, which can include this server and its neighbors,
+  so list the services jobs need instead.
+
+Guest traffic meets the rules in this order, so the exceptions in step 3 can
+never open what an earlier step drops:
+
+1. **Before address translation**: drop a packet from a forged source
+   address, or addressed to the host itself. Packets that reach the host's
+   input are dropped too, so no service on the host is reachable.
+2. **Always dropped**: IPv6; anything for another tap device, the guests'
+   subnet, loopback, link-local (where cloud metadata services live),
+   multicast or reserved addresses; the controller's addresses; port 25.
+3. **The exceptions**: the `network.allow` entries, on their ports, and
+   private DNS servers on port 53, out of any interface.
+4. **Also dropped**: every other private address, and anything that wouldn't
+   leave through the uplink.
+5. **Allowed**: the rest, which is the internet through the uplink, with NAT.
+
+An entry that overlaps step 2's ranges is refused when the file is read, so
+the mistake shows at once; the order means it couldn't open them anyway.
+With `network.allow` empty, which is the default, guests reach no private
+address but the DNS servers.
 
 The agent applies the whole table in one transaction (`nft -f`), so the rules
 are never half there. It checks them every 30 seconds and before every boot,
 and puts them back if something removed them, such as an `nftables.service`
 restart that flushed everything.
+
+`systemctl reload fc-scaleset-agent` re-reads `network.dns` and
+`network.allow` without stopping microVMs: the rules change at once, and
+microVMs booted afterwards get the new DNS servers. A DNS server that running
+microVMs booted with stays allowed until they've ended, so changing
+resolvers doesn't cut off jobs in progress. A file that doesn't validate
+changes nothing, and other changes to it need a restart, which the log says.
+Reports include both settings, and the server's page in the UI shows them.
 
 ## Loops
 
@@ -146,7 +195,9 @@ The reconcile loop, for every assignment:
   time; waiting for a launch slot isn't a reason to refuse. Booting is
   today's launch: a network slot, a jail with the kernel and a copy of the
   prepared root file system, a tap device owned by the slot's UID, jailer and
-  Firecracker, and the JIT config in MMDS. From the moment it's taken, the
+  Firecracker, and the JIT config in MMDS, with the CA certificates that came
+  with it, if any ([Runner images](09-runner-images.md#the-metadata)). From
+  the moment it's taken, the
   runner is in every report as `preparing`, even while it waits for a launch
   slot, so the controller always knows the agent has it. An agent boots each
   runner once per run; if the boot fails, it reports the failure and never
@@ -158,10 +209,10 @@ The reconcile loop, for every assignment:
   once the runner is listening for jobs. The agent then clears the JIT config
   from the metadata, and its next report says the runner is listening. The
   line is part of the
-  [boot contract](https://github.com/pipelineorbit/fc-runner-images#boot-contract),
-  like the smoke test's result lines, so the host doesn't depend on the
-  runner's own wording. An image built before the line existed never counts
-  as listening, so its runners end at the boot timeout, as with a
+  [runner contract](09-runner-images.md#what-the-guest-does), like the smoke
+  test's result lines, so the host doesn't depend on the runner's own
+  wording. An image whose guest never prints it never counts as listening,
+  so its runners end at the boot timeout, as with a
   [broken image](07-failures.md#a-broken-image).
 
   Clearing the metadata is a precaution, not a boundary: `fc-runner` blocks
@@ -199,13 +250,18 @@ scheduler only uses images reported `ready`.
   and `truncate`, as an unprivileged system user (`fcs-image`, which
   `host/install.sh` creates), on files that user owns. A malformed image can
   then exploit a bug in e2fsprogs only as that user, not as root.
-- **Declared sizes.** fc-runner-images puts each layer's size uncompressed,
+- **Declared sizes.** Every image declares each layer's size uncompressed,
   in bytes as a decimal string, in the layer descriptor's annotation
-  `vnd.pipelineorbit.firecracker.uncompressed-size`. The agent sets that much
-  aside before it pulls, and stops a decompression that goes past it, so a
-  bad or hostile image can't fill the disk. It won't pull an image without
-  the annotation, which only builds from before it was added lack; images
-  already on the server are measured instead.
+  `vnd.pipelineorbit.firecracker.uncompressed-size`
+  ([Runner images](09-runner-images.md#the-artifact)). The agent sets that
+  much aside before it pulls, and stops a decompression that goes past it, so
+  a bad or hostile image can't fill the disk. It won't pull an image without
+  the annotation, and the controller doesn't roll one out.
+- **Contract versions.** The agent only pulls images whose artifact type is a
+  version of the runner contract it knows
+  ([Runner images](09-runner-images.md#versions)). Any other is `failed`,
+  with the version in the error, so a server whose agent is too old for a
+  new image says so rather than failing its boots.
 - **One disk budget.** Images and guests share the file system, minus the
   headroom. Space is counted as the blocks actually used, not file sizes: a
   prepared root file system is a sparse file far smaller on disk than its
@@ -338,4 +394,8 @@ need a person rather than a restart.
 
 `fc-scaleset smoke` and `fc-scaleset image pull` still work on a server
 without a controller. As today, they use the agent's state directory and tap
-prefix by default, so stop the agent first or pass other values.
+prefix by default, so stop the agent first or pass other values. Two image
+commands are new, for building images
+([Runner images](09-runner-images.md#the-artifact)): `image push` makes an
+image from a directory and pushes it, and `image pull --dir` writes one to a
+directory. Neither needs root or KVM.

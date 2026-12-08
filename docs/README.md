@@ -24,7 +24,9 @@ Read the documents in order. Each starts with a short summary.
 | [Web UI and metrics](design/06-web-ui.md) | Password login, JSON API, the React app, stats, Prometheus |
 | [Failures](design/07-failures.md) | What happens when each part breaks, and how it recovers |
 | [Security](design/08-security.md) | Trust boundaries, where secrets live, tokens |
-| [Migration and plan](design/09-migration-and-plan.md) | Moving from the single service, build order, open questions |
+| [Runner images](design/09-runner-images.md) | The runner contract any image meets, the artifact, building and testing your own |
+| [GHE.com and GHES](design/10-github-enterprise.md) | Scale sets on GHE.com and GitHub Enterprise Server: URLs, credentials, private CAs and networks |
+| [Migration and plan](design/11-migration-and-plan.md) | Moving from the single service, build order, open questions |
 
 The diagrams are SVGs generated from code in [diagrams/src](diagrams/src);
 its [README](diagrams/src/README.md) explains how to change them.

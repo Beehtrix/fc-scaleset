@@ -40,7 +40,7 @@ controller rebuilds its view from them after any interruption.
 | The network between a server and the controller | Its lease | Jobs carry on; once the server is lost, its idle runners are removed and replaced elsewhere. | The agent stops what the controller gave up on. |
 | GitHub's API | Listener and API errors | That scale set's worker backs off. Others carry on. | Automatic, once GitHub answers. |
 | The image registry | Agents' pulls | A new digest doesn't roll out; servers keep using the previous one. | Pulls are retried with backoff. |
-| A broken guest image | Runners ending, or never listening, before their job | That scale set backs off on each server, then everywhere: one runner at a time, with growing waits. | Pin a digest that works and reload. |
+| A broken guest image | The controller's check of each new digest; runners ending, or never listening, before their job | A digest that isn't a runner image isn't rolled out. One that is, but doesn't work, makes its scale set back off on each server, then everywhere: one runner at a time, with growing waits. | Pin a digest that works and reload. |
 | A broken server (disk, network, Firecracker) | Boot failures, refusals, host checks, guests that never listen | That server backs off, or its checks make it unschedulable. Scale sets keep running elsewhere. | Fix it; the breakers close on the next good runner. |
 
 ## The controller restarts
@@ -131,6 +131,13 @@ GitHub, as they do today when the service restarts. For planned restarts,
 drain the server first ([Agent](03-agent.md#restarts-and-shutdown)).
 
 ## A broken image
+
+Something that isn't a runner image at all (a container image pushed to the
+tag, a manifest without declared sizes, a contract version the controller
+doesn't know) never reaches a server: the controller checks each new
+digest's manifest, keeps the previous digest, and says why
+([Controller](02-controller.md#images-and-firecracker)). The rest of this
+section is about images that pass that check but don't work.
 
 Runners that boot but end, or never get to `listening`, before their job
 starts count against their scale set on that server, as soon as the agent
@@ -239,6 +246,12 @@ failing disk) or lost is restored from a backup
 - **A proxy in front of the controller** answering `401` or `409` on its own:
   agents only stop microVMs on the controller's explicit error codes, so a
   misbehaving proxy delays work without killing jobs.
+- **Guests that can't reach a private GitHub Enterprise Server**: no
+  `network.allow` entry for it, DNS servers that can't resolve its name, or
+  an image that doesn't trust its CA. Its runners never listen, so that scale
+  set's breakers open on those servers, and each runner's page shows the
+  console tail with the runner's error. Servers that are set up right keep
+  running it ([GHE.com and GHES](10-github-enterprise.md#when-it-doesnt-work)).
 - **A wrong clock on a server**: stop times reach the agent as time left,
   which it counts on its monotonic clock ([Agent](03-agent.md#stop-times-and-clocks)),
   and leases are timed by the controller's clock, so a skew can't stop

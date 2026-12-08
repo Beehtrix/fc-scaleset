@@ -2,7 +2,8 @@
 
 The split keeps GitHub credentials on the controller alone. Servers get only
 what they need to run their own microVMs, and the guests' isolation is
-today's, with two more network rules. This page lists where each secret
+today's, with the changes to the network rules in
+[Agent](03-agent.md#network-rules). This page lists where each secret
 lives, what each trust boundary protects, and what an attacker gets from
 each part.
 
@@ -36,7 +37,7 @@ backups like the controller's other secrets, since they hold its CA key.
 | Controller and GitHub | HTTPS; the scale set's GitHub App (recommended) or token, with the permissions in [host/README.md](../../host/README.md#the-env-file) |
 | Agents and the controller | TLS 1.3, with the controller's CA pinned from the join token, checked in the handshake before the token is sent, or a certificate you provide; a per-server bearer token; numbered runs, so a stale process can't act |
 | Each agent and other servers' work | The token identifies one server, and every read and change is limited to that server's runners |
-| A microVM and its host | Firecracker, jailer's chroot and seccomp filters, a UID per microVM, and nftables rules: guests can't reach the host, each other, private ranges, the controller, or port 25, and can only send from their own address |
+| A microVM and its host | Firecracker, jailer's chroot and seccomp filters, a UID per microVM, and nftables rules: guests can't reach the host, each other, private ranges other than the addresses the server allows, the controller, or port 25, and can only send from their own address |
 | A guest image and its host | The image's file system is checked and grown by an unprivileged user, not root, and each part may only be as big as the image declares |
 | You and the web UI | A password, rate limits, an `HttpOnly`, `SameSite=Strict` session cookie, TLS unless on loopback |
 | You and `ctl` | The admin socket: mode 0600, in a directory only the controller's user can open |
@@ -51,7 +52,14 @@ It only identifies that one ephemeral runner, which is already running this
 job. A job can't reach
 the agent (the host is blocked), other microVMs, or the controller, and it
 can't send from another guest's address, or from one outside the guests'
-range, which would leave without NAT. Firecracker microVMs share the host's
+range, which would leave without NAT. It can reach the private addresses and
+ports its server allows (`network.allow`, such as a GitHub Enterprise
+Server's HTTPS port), so keep that list to what jobs need, with ports, and
+leave out anything that forwards traffic, such as a proxy, which opens
+whatever it reaches. The server decides that list, not the controller, and
+no entry can open the host, other guests, link-local addresses or the
+controller: those are dropped before the list is consulted
+([Agent](03-agent.md#network-rules)). Firecracker microVMs share the host's
 CPU cores, so for jobs you don't trust to share hardware, see
 [Mixed trust](#mixed-trust).
 
@@ -89,7 +97,8 @@ backups, since a copy is the same server
 attacker can register runners and receive any scale set's jobs and their
 secrets. It doesn't give root on servers: agents only install Firecracker
 releases whose hashes they were built with, prepare images unprivileged, and
-run guests in jails. Protect the controller the way you'd protect the GitHub
+run guests in jails. Nor can it open a server's private network to guests:
+each server sets what its guests may reach. Protect the controller the way you'd protect the GitHub
 credentials:
 
 - The controller runs as its own unprivileged user, with systemd hardening
@@ -139,6 +148,9 @@ organizations with different trust:
 - Pin image digests (`image: ...@sha256:...`) for sensitive pools, so a new
   build reaches them only when you choose. A digest names exact bytes, not
   who published them.
+- A server's `network.allow` holds for every guest on it. Give scale sets
+  whose jobs shouldn't reach those addresses servers of their own, and keep
+  the entries to the ports jobs need.
 
 ## Defaults that matter
 

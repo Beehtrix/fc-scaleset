@@ -14,10 +14,16 @@ one-server install becomes a controller and an agent on the same machine.
    settings (or leave: GitHub removes it within a day).
 2. Run `sudo host/install.sh one-server`. It installs and starts the
    controller and an agent, joined over `https://127.0.0.1:8443`
-   ([Controller](02-controller.md#installing-and-upgrading)). The agent keeps
-   `/var/lib/fc-scaleset`, so images already pulled are reused.
+   ([Controller](02-controller.md#installing-and-upgrading)). The agent takes
+   over `/var/lib/fc-scaleset`, and deletes the images the old service
+   pulled once nothing lists them.
 3. Write the scale set into `/etc/fc-scaleset/controller.yaml` from the old env
-   file (table below), and reload the controller.
+   file (table below), and reload the controller. An image pinned by digest
+   in the env file has to be a build that meets the runner contract: older
+   builds of fc-runner-images lack the declared sizes and the listening line,
+   so the controller won't roll them out
+   ([Runner images](09-runner-images.md#how-fc-scaleset-checks-an-image)).
+   Pin a newer build, or use the tag.
 4. The controller finds the existing scale set on GitHub by name and runner
    group and reuses it, as the service did on every start.
 
@@ -61,7 +67,7 @@ What happens to today's code:
 | Today | Becomes |
 |---|---|
 | `internal/firecracker` | Used by the agent, with changes. A microVM's size, boot arguments and Firecracker binaries move from the launcher's `Config` to each microVM's `Spec`, since one agent runs several shapes and, during an upgrade, two Firecracker releases. The console tail comes from a 16 KiB buffer in memory, since the log file stops at 32 MiB, and nothing reading the console may block or fail. |
-| `internal/image` | Used by the agent, with changes. `Prune` keeps a set of images, every one the assignments list or a microVM uses, rather than one. `Prepare` uses a temporary file of its own for each call, and runs its commands as the unprivileged `fcs-image` user. A pull stops when a part decompresses to more than the image declares. |
+| `internal/image` | Used by the agent, with changes. `Prune` keeps a set of images, every one the assignments list or a microVM uses, rather than one. `Prepare` uses a temporary file of its own for each call, and runs its commands as the unprivileged `fcs-image` user. A pull checks the artifact type against the contract versions it knows, and stops when a part decompresses to more than the image declares. The image info layer becomes optional. A new `Push` makes the artifact from a directory, for `image push`, and the controller uses the manifest checks too ([Runner images](09-runner-images.md#how-fc-scaleset-checks-an-image)). |
 | `internal/network` | Used by the agent as it is. |
 | `scaler.go` | Split. Acquiring jobs, the desired count, early-exit accounting, JIT configs and removing runners go to the scale set worker. Booting, stop grace and stopping after a job go to the agent, driven by stop times. Its tests move with each part. |
 | `host.go` | The agent's host setup and launcher. |
@@ -82,13 +88,16 @@ agent reads, `fc-runner: listening`.
    query.
 2. **Agent and protocol**: join, connect, watch and status against a fake
    controller; the agent's host setup, network rules, image sync and microVM
-   loop, on the changed `internal/firecracker` and `internal/image`. `smoke`
-   keeps working throughout. In fc-runner-images, `build.sh push` adds the
+   loop, on the changed `internal/firecracker` and `internal/image`, with
+   `network.allow`. `smoke` keeps working throughout; `image push` and
+   `image pull --dir` are added. In fc-runner-images, `build.sh push` adds the
    `vnd.pipelineorbit.firecracker.uncompressed-size` annotation to each layer
-   ([Agent](03-agent.md#images)), and its README lists it with the
-   artifact's media types.
-3. **Controller core**: config, scale set workers, scheduler, fleet, JIT
-   cache. End to end on one server with a real scale set.
+   ([Agent](03-agent.md#images)), `fc-runner` trusts `runner.caCerts`, and
+   the README's boot contract section points to
+   [Runner images](09-runner-images.md) instead of restating it.
+3. **Controller core**: config, scale set workers (with `caFile`),
+   scheduler, fleet, JIT cache, and the image check before a rollout. End to
+   end on one server with a real scale set.
 4. **Failures and operations**: leases, lost servers, breakers, restart
    reconciliation, drain and cordon, `ctl`, config reload. A test for every
    case in [Failures](07-failures.md).
@@ -126,6 +135,20 @@ agent reads, `fc-runner: listening`.
   | A report with oversized host facts, and an agent that keeps a runner past its stop time. | The report gets `413` and changes nothing; the runner ends as `lifetime` 5 minutes after its stop time, counted against the server. |
   | A server's clock is set an hour back while its runners run. | They stop at their stop times, not an hour late. |
 - **Agent**: a fake launcher and a fake controller.
+- **Other GitHubs and images**: a fake GitHub on a GHE.com-style host and on
+  a GHES-style one, with a certificate from a test CA that the worker
+  accepts only with `caFile`. A tag that moves to a container image, or to
+  an image too big for `diskGiB`, never rolls out. An agent that doesn't know
+  an image's contract version reports it `failed` and gets none of its
+  runners. `image push`, then `image pull --dir`, gives back the same files.
+  `host/test-network-up.sh` checks that an allowed address is reachable
+  through a second interface, with Docker's forward policy set to drop; that
+  an entry with a port opens only that port; that other private addresses,
+  the controller, the host and a port Docker publishes on it aren't
+  reachable; and that an entry covering the guests' subnet or link-local,
+  put straight into the template past validation, still opens neither. In fc-runner-images, `fc-runner-test.sh`
+  checks that `caCerts` lands in the system store and in the runner's
+  `NODE_EXTRA_CA_CERTS`.
 - **CI on a KVM runner**: today's smoke job grows into a controller and an
   agent on one machine, with a fake GitHub, booting the published image.
 - **By hand**: a real scale set on a test repository, as during the first
@@ -162,6 +185,10 @@ agent reads, `fc-runner: listening`.
   at once. For now, pin digests to choose when a build reaches a pool.
 - Keeping room for a large runner that's waiting while smaller ones keep
   taking the space it needs. For now, give large shapes servers of their own.
+- Proxy settings for guests, sent in the metadata as `caCerts` is, so the
+  stock images work where jobs must use a proxy.
+- `network.allow` entries for some scale sets only, rather than every guest
+  on the server.
 - A sweep for registrations nobody tracks any more (after a lost database),
   instead of waiting for GitHub to remove them. The scaleset client has no
   call to list a scale set's runners, so it would need the REST API.
