@@ -76,7 +76,13 @@ func newFakeController(t *testing.T) *fakeController {
 
 // newJoinToken makes a join token good for uses joins.
 func (f *fakeController) newJoinToken(uses int, labels map[string]string) agentapi.JoinToken {
-	tok := agentapi.NewJoinToken(f.ca.Cert.Raw)
+	return f.newJoinTokenWithCA(f.ca.Cert.Raw, uses, labels)
+}
+
+// newJoinTokenWithCA makes a join token that carries caDER, or no CA, as
+// a controller with its own certificate makes.
+func (f *fakeController) newJoinTokenWithCA(caDER []byte, uses int, labels map[string]string) agentapi.JoinToken {
+	tok := agentapi.NewJoinToken(caDER)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.joinTokens[tok.ID] = &fakeJoinToken{secretHash: tok.SecretHash(), uses: uses, labels: labels}

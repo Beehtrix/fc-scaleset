@@ -315,3 +315,57 @@ func TestDamagedIdentity(t *testing.T) {
 	_, err := loadIdentity(dir)
 	assert.ErrorContains(t, err, "damaged")
 }
+
+func TestCAFileWhenTheTokenHasNoCA(t *testing.T) {
+	f := newFakeController(t)
+	other, err := pki.NewCA("someone else", time.Now(), time.Hour)
+	require.NoError(t, err)
+	writePEM := func(t *testing.T, data []byte) string {
+		path := filepath.Join(t.TempDir(), "ca.pem")
+		require.NoError(t, os.WriteFile(path, data, 0o644))
+		return path
+	}
+
+	t.Run("a matching file", func(t *testing.T) {
+		a := newTestAgent(t, f, "with-file")
+		a.cfg.CAFile = writePEM(t, f.ca.CertPEM())
+		a.writeJoinToken(t, f.newJoinTokenWithCA(nil, 1, nil))
+		id, err := a.Join(context.Background())
+		require.NoError(t, err)
+		assert.Nil(t, id.CA, "nothing to keep: the file is read every time")
+		_, err = a.Connect(context.Background(), id)
+		require.NoError(t, err, "connecting trusts the file too")
+	})
+	t.Run("an unrelated file", func(t *testing.T) {
+		a := newTestAgent(t, f, "unrelated")
+		a.cfg.CAFile = writePEM(t, other.CertPEM())
+		a.writeJoinToken(t, f.newJoinTokenWithCA(nil, 1, nil))
+		joins := f.joins
+		_, err := a.Join(context.Background())
+		assert.ErrorContains(t, err, "certificate")
+		assert.Equal(t, joins, f.joins, "nothing is sent")
+		assert.Empty(t, a.sleeps)
+	})
+	t.Run("a file that isn't PEM", func(t *testing.T) {
+		a := newTestAgent(t, f, "invalid")
+		a.cfg.CAFile = writePEM(t, []byte("not a certificate"))
+		a.writeJoinToken(t, f.newJoinTokenWithCA(nil, 1, nil))
+		_, err := a.Join(context.Background())
+		assert.ErrorContains(t, err, "failed to read caFile")
+	})
+	t.Run("no file: the system's roots", func(t *testing.T) {
+		a := newTestAgent(t, f, "system")
+		a.writeJoinToken(t, f.newJoinTokenWithCA(nil, 1, nil))
+		_, err := a.Join(context.Background())
+		assert.ErrorContains(t, err, "certificate")
+	})
+	t.Run("the token's CA comes first", func(t *testing.T) {
+		a := newTestAgent(t, f, "token-first")
+		a.cfg.CAFile = writePEM(t, other.CertPEM())
+		a.writeJoinToken(t, f.newJoinToken(1, nil))
+		id, err := a.Join(context.Background())
+		require.NoError(t, err)
+		_, err = a.Connect(context.Background(), id)
+		require.NoError(t, err)
+	})
+}
