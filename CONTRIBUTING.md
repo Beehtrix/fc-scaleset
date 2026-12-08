@@ -1,0 +1,123 @@
+# Contributing
+
+Bug reports, fixes, documentation and feedback on the design are all
+welcome. This page says how to get a change in. AI coding agents also follow
+[AGENTS.md](AGENTS.md).
+
+## Before you start
+
+- **Security problems** go through [SECURITY.md](SECURITY.md), never a
+  public issue.
+- **Bugs**: open an issue with the commit you built, the host's OS, kernel
+  and Firecracker version, what you ran, what you expected and what
+  happened, with the logs. Remove tokens, keys and JIT configs from anything
+  you paste.
+- **Features and larger changes**: open an issue first, so we can agree on
+  the approach before you spend time on it. Small fixes can go straight to a
+  pull request.
+- **The design** in [docs/design](docs/README.md) is a proposal for a
+  controller and agents, not what the code does today. Issues and pull
+  requests on it are welcome. Code for it follows the build order in the
+  [plan](docs/design/11-migration-and-plan.md#build-order), a step at a time.
+
+## Setting up
+
+You need Go (the version in [go.mod](go.mod)),
+[shellcheck](https://www.shellcheck.net) and
+[actionlint](https://github.com/rhysd/actionlint). Node.js 20 or newer is
+needed only to rebuild the diagrams. The unit tests run on Linux or macOS
+without KVM, root or credentials: they use fakes for GitHub, Firecracker's
+API and the registry.
+
+Booting real microVMs needs an x86_64 Linux machine with KVM, and changes
+that machine: `host/setup.sh` installs packages and Firecracker, and
+`host/network-up` changes its firewall and routing. Use a machine you can
+spare. CI does this on GitHub-hosted runners.
+
+## Checks
+
+CI runs these on every pull request. Run them before you push:
+
+```sh
+gofmt -l .        # prints nothing when everything is formatted
+go vet ./...
+go test -race ./...
+grep -rlE '^#!/usr/bin/env bash' --exclude-dir=.git . | xargs shellcheck
+actionlint
+```
+
+If you change `host/network-up`, also run `sudo host/test-network-up.sh` on
+Linux with nftables. It checks the guests' isolation in network namespaces
+and leaves the machine's own network alone. CI also boots the published guest
+image in a microVM (the `smoke` job).
+
+## Making a change
+
+- Keep a pull request to one change, with its tests and docs. Don't mix in
+  reformatting or refactoring of code you aren't otherwise changing.
+- Add or update tests for what you change. A bug fix comes with a test that
+  fails without it.
+- When behavior or a documented detail changes, update
+  [README.md](README.md), [host/README.md](host/README.md) or the design
+  docs in the same pull request.
+- **Go**: `gofmt`, the standard library where it will do, `log/slog` for
+  logging, and errors wrapped with context
+  (`fmt.Errorf("failed to pull %s: %w", ref, err)`). A new dependency needs a reason in
+  the pull request.
+- **Shell**: bash with `set -euo pipefail`, clean under shellcheck.
+- **Versions** are pinned in [versions.env](versions.env), with the SHA-256
+  of anything downloaded, and Renovate proposes updates. Never verify a
+  download against a checksum fetched from the same place.
+- **Diagrams** are drawn by code: edit `docs/diagrams/src/diagrams/<name>.mjs`,
+  rebuild as [its README](docs/diagrams/src/README.md) says, and commit the
+  `.mjs` and the `.svg` together.
+- **Writing**: plain, direct English in short sentences, with American
+  spelling. Say why, not only what.
+- **Commits**: a short subject in the imperative ("Add ...", "Fix ..."), and a
+  body that explains why when it isn't obvious.
+
+### Changes that need extra care
+
+These parts keep guests isolated and credentials safe. A change to them keeps
+the existing tests passing, adds tests for what's new, and says in the pull
+request what it changes for security:
+
+- `host/network-up` and `host/test-network-up.sh`: what guests can reach.
+- `internal/firecracker` and `host.go`: jailer, UIDs, chroots, the kernel
+  command line and the metadata.
+- `internal/image`: pulling and preparing images, which are untrusted input.
+- Anything that handles GitHub App keys, tokens or JIT configs. They must
+  never reach the disk, logs, the kernel command line or `ps` output.
+- `versions.env` and `host/setup.sh`: what gets downloaded, and how it's
+  verified.
+
+## Pull requests
+
+Say what changed and why, and how you tested it: the commands you ran and
+what they showed. Link the issue it closes. A maintainer reviews it, and CI
+has to pass before it's merged.
+
+## AI-assisted contributions
+
+You can use AI tools. You're still the author, so:
+
+- Read, understand and test everything you submit. Don't open a pull request
+  with code you can't explain, or say checks passed that you didn't run.
+- Say in the pull request which tools you used, and for what.
+- Make sure nothing in it comes from code under a license that doesn't allow
+  it (see below), whoever or whatever wrote it.
+- Check issues, reviews and security reports yourself before you post them,
+  whatever tool drafted them.
+
+Agents working in this repository follow [AGENTS.md](AGENTS.md). A pull
+request that looks unreviewed, or that ignores these rules, may be closed
+without a detailed review.
+
+## License
+
+fc-scaleset is under the [Apache License 2.0](LICENSE). As its section 5
+says, anything you submit for inclusion is under the same license, with no
+additional terms, and there's no contributor agreement to sign. By opening a
+pull request you confirm you have the right to submit it under that license:
+it's your own work, or it comes from code under a compatible license whose
+notice you've kept.

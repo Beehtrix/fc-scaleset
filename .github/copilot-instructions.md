@@ -1,0 +1,40 @@
+# Copilot instructions
+
+The full instructions for coding agents are in [AGENTS.md](../AGENTS.md) at
+the repository root. This file is a short version of them for the Copilot
+features that read only this file. Keep the two consistent.
+
+fc-scaleset runs GitHub Actions jobs in Firecracker microVMs, one fresh
+microVM per job, next to GitHub credentials. What runs today is a single
+service (the root `*.go` files, `internal/` and `host/`). `docs/design/` is a
+proposed controller and agents, not implemented: never describe it as
+current behavior.
+
+## Rules that are never weakened
+
+- Guests reach the internet through NAT only, and can't reach the host,
+  other microVMs, private or link-local addresses (except ones an operator
+  explicitly allows), the controller or port 25, or send from another
+  address. `host/test-network-up.sh` must keep passing.
+- Every microVM runs under jailer, with its own chroot and UID.
+- GitHub App keys, tokens and JIT configs never reach disk, logs, error
+  messages, the kernel command line or command-line arguments.
+- Downloads are verified against SHA-256 values pinned in the repository,
+  never against a checksum fetched from the same place.
+- Images and registry responses are untrusted input.
+- No `InsecureSkipVerify`, and no wider file modes or workflow permissions
+  than needed.
+
+## Checks
+
+`gofmt -l .` prints nothing, `go vet ./...`, `go test -race ./...`,
+shellcheck on every bash script, and actionlint. Diagrams are generated from
+`docs/diagrams/src/diagrams/*.mjs`; never edit an SVG by hand.
+
+## When reviewing
+
+Flag changes that weaken any rule above, add a download without a pinned
+hash, add a dependency without a reason, change behavior without tests, or
+change behavior or a documented fact without updating README.md,
+host/README.md or the design docs. Flag claims about GitHub's API that
+don't match the actions/scaleset version in `go.mod`.

@@ -3,3 +3,6 @@ bin/
 node_modules/
 # Local working files, never committed.
 /scratch/
+# Personal AI agent settings and instructions.
+CLAUDE.local.md
+.claude/settings.local.json

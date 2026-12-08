@@ -247,7 +247,13 @@ them; protect them accordingly.
   could run code on your server's network. Put it in a runner group limited to
   the repositories that need it.
 
+To report a vulnerability, follow [SECURITY.md](SECURITY.md) rather than
+opening a public issue.
+
 ## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) before you open a pull request. AI
+coding agents follow [AGENTS.md](AGENTS.md).
 
 ```bash
 go test -race ./...
