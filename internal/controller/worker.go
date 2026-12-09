@@ -57,6 +57,7 @@ const (
 	endReconfigured       = "reconfigured"
 	endLost               = "lost"
 	endDrained            = "drained"
+	endPaused             = "paused"
 )
 
 // lostBusyCheckEvery is how often the worker asks GitHub whether a busy
@@ -124,6 +125,9 @@ type worker struct {
 	// its end is counted: for tests.
 	afterScaleCheck func()
 	afterStopUnbusy func()
+	// afterPauseRead, if set, runs between reading the paused flag and
+	// applying it: for tests.
+	afterPauseRead func()
 
 	// sessionMu is held for reading while a runner is published, and for
 	// writing while the session ends, so a runner is only published while
@@ -139,6 +143,16 @@ type worker struct {
 	// labelsOnGitHub are the scale set's labels on GitHub when they differ
 	// from the configuration's.
 	labelsOnGitHub []string
+	// paused keeps the listener stopped; stopListener, while it runs,
+	// stops it, stoppedForPause says it did, and resumed wakes a paused
+	// listener loop or its retry wait.
+	paused          bool
+	stopListener    context.CancelFunc
+	stoppedForPause bool
+	resumed         chan struct{}
+	// pauseMu makes reading the paused flag and applying it one step, so
+	// an older read can't be applied over a newer one.
+	pauseMu sync.Mutex
 }
 
 // labelsDiffer reports whether two label sets have different names, in any
@@ -179,7 +193,7 @@ func newWorker(cfg ScaleSetConfig, gh gitHubAPI, caCerts string, d workerDeps) *
 	return &worker{
 		name: cfg.Name, cfg: cfg, gh: gh, caCerts: caCerts, version: d.version, owner: d.owner,
 		store: d.store, jit: d.jit, notify: d.notify, logger: d.logger.With("scaleSet", cfg.Name), now: d.now,
-		wakeScheduler: d.wakeScheduler, serverLost: d.serverLost, lockServer: d.lockServer, breakers: d.breakers, wakeCh: make(chan struct{}, 1), lostChecked: map[string]time.Time{},
+		wakeScheduler: d.wakeScheduler, serverLost: d.serverLost, lockServer: d.lockServer, breakers: d.breakers, wakeCh: make(chan struct{}, 1), resumed: make(chan struct{}, 1), lostChecked: map[string]time.Time{},
 		callTimeout: gitHubCallTimeout, passBudget: gitHubPassBudget,
 	}
 }
@@ -193,16 +207,19 @@ func (w *worker) wake() {
 }
 
 // listening reports whether the scale set's listener holds a session and
-// has statistics from it: without one, its counts are stale, and nobody
-// would take its runners' jobs.
+// has statistics from it, and isn't paused: without one, its counts are
+// stale, and nobody would take its runners' jobs.
 func (w *worker) listening() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.sess != nil && w.stats != nil
+	return w.sess != nil && w.stats != nil && !w.paused
 }
 
 // run runs the listener and the reconcile loop until ctx ends.
 func (w *worker) run(ctx context.Context) {
+	if !w.loadPaused(ctx) {
+		return
+	}
 	var wg sync.WaitGroup
 	wg.Go(func() { w.listen(ctx) })
 	tick := time.NewTicker(reconcileEvery)
@@ -330,14 +347,126 @@ func (w *worker) changed(servers ...*string) {
 	}
 }
 
-// listen runs the listener, starting it again after a failure.
+// loadPaused reads whether the scale set is paused, so a paused one
+// doesn't open a session at start. It tries until it can, and returns
+// false if ctx ends first.
+func (w *worker) loadPaused(ctx context.Context) bool {
+	for {
+		err := w.syncPaused(ctx)
+		if err == nil {
+			return true
+		}
+		w.logger.Error("failed to read the scale set; trying again", "error", err)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+// syncPaused reads whether the scale set is paused and applies it. The
+// database is what counts: reads and applies are serialized, so the last
+// one applied is at least as new as every change committed before it
+// began, whatever order changes were announced in.
+func (w *worker) syncPaused(ctx context.Context) error {
+	w.pauseMu.Lock()
+	defer w.pauseMu.Unlock()
+	row, err := w.store.Read.GetScaleSet(ctx, w.name)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if w.afterPauseRead != nil {
+		w.afterPauseRead()
+	}
+	w.setPaused(err == nil && row.Paused != 0)
+	return nil
+}
+
+// setPaused pauses or resumes the scale set's listener. Pausing ends the
+// message session, so GitHub sends it no more jobs; its runners carry on.
+func (w *worker) setPaused(paused bool) {
+	// Scaling and publishing check the session under sessionMu: once a
+	// pause is set, none that checked before it is still going on.
+	w.sessionMu.Lock()
+	defer w.sessionMu.Unlock()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.paused == paused {
+		return
+	}
+	w.paused = paused
+	if paused && w.stopListener != nil {
+		w.stopListener()
+		w.stoppedForPause = true
+		// The session is over now, not once the listener has wound down:
+		// a resume meanwhile mustn't make it look live again.
+		w.sess, w.stats = nil, nil
+	}
+	if !paused {
+		select {
+		case w.resumed <- struct{}{}:
+		default:
+		}
+	}
+	w.wake()
+}
+
+// waitResumed waits while the scale set is paused, and returns false if
+// ctx ends first.
+func (w *worker) waitResumed(ctx context.Context) bool {
+	for {
+		w.mu.Lock()
+		paused := w.paused
+		w.mu.Unlock()
+		if !paused {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-w.resumed:
+		}
+	}
+}
+
+// listen runs the listener, starting it again after a failure, and keeps
+// it stopped while the scale set is paused.
 func (w *worker) listen(ctx context.Context) {
 	backoff := listenerBackoffMin
 	for ctx.Err() == nil {
+		if !w.waitResumed(ctx) {
+			return
+		}
+		listenCtx, stop := context.WithCancel(ctx)
+		w.mu.Lock()
+		if w.paused {
+			w.mu.Unlock()
+			stop()
+			continue
+		}
+		w.stopListener = stop
+		w.mu.Unlock()
 		started := w.now()
-		err := w.listenOnce(ctx)
+		err := w.listenOnce(listenCtx)
+		w.mu.Lock()
+		w.stopListener = nil
+		// Stopped for a pause, even if resumed since: not a failure.
+		paused := w.paused || w.stoppedForPause
+		w.stoppedForPause = false
+		if paused {
+			w.listenErr = ""
+		}
+		w.mu.Unlock()
+		stop()
 		if ctx.Err() != nil {
 			return
+		}
+		if paused {
+			w.logger.Info("paused: the message session is closed, and GitHub sends no more jobs")
+			backoff = listenerBackoffMin
+			w.wake()
+			continue
 		}
 		if w.now().Sub(started) >= listenerHealthy {
 			backoff = listenerBackoffMin
@@ -351,8 +480,11 @@ func (w *worker) listen(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(backoff):
+			backoff = min(backoff*2, listenerBackoffMax)
+		case <-w.resumed:
+			// An operator resumed it: try now, as after a pause.
+			backoff = listenerBackoffMin
 		}
-		backoff = min(backoff*2, listenerBackoffMax)
 	}
 }
 
@@ -391,7 +523,13 @@ func (w *worker) listenOnce(ctx context.Context) error {
 		return err
 	}
 	w.mu.Lock()
-	w.sess, w.listenErr = sess, ""
+	// A pause cancels ctx under w.mu: a session it ended isn't published.
+	if err := ctx.Err(); err != nil {
+		w.mu.Unlock()
+		return err
+	}
+	// Statistics come from this session's listener, not an earlier one's.
+	w.sess, w.stats, w.listenErr = sess, nil, ""
 	w.mu.Unlock()
 	w.logger.Info("listening for jobs", "scaleSetID", id)
 	return l.Run(ctx, w)
@@ -669,6 +807,11 @@ type removal struct {
 
 // reconcile is one pass: bookkeeping first, GitHub calls last.
 func (w *worker) reconcile(ctx context.Context) error {
+	// An operator's pause or resume is announced at once; reading it here
+	// too catches one whose announcement failed.
+	if err := w.syncPaused(ctx); err != nil {
+		return err
+	}
 	runners, removals, err := w.decide(ctx)
 	if err != nil {
 		return err
@@ -772,6 +915,9 @@ func (w *worker) decide(ctx context.Context) ([]db.Runner, []removal, error) {
 	if err := w.giveUpLost(ctx, runners, &removals); err != nil {
 		return nil, nil, err
 	}
+	if err := w.pauseRunners(ctx, runners, &removals); err != nil {
+		return nil, nil, err
+	}
 
 	// Settle: exits no job message claimed in time are early exits.
 	if err := w.store.Tx(ctx, func(q *db.Queries) error {
@@ -855,6 +1001,54 @@ func (w *worker) drain(ctx context.Context, runners []db.Runner, removals *[]rem
 	}
 	for _, rn := range unregistered {
 		w.registeringEnded(1, rn, endDrained)
+	}
+	return nil
+}
+
+// pauseRunners empties a paused scale set, so it takes no new jobs:
+// pending runners are cancelled, starting and idle ones are removed
+// through GitHub first, and busy ones finish. One GitHub refuses to
+// remove has just taken a job; without a session no job message says so,
+// so the exits of its runners are taken as short jobs, not failures.
+func (w *worker) pauseRunners(ctx context.Context, runners []db.Runner, removals *[]removal) error {
+	w.mu.Lock()
+	paused := w.paused
+	w.mu.Unlock()
+	if !paused {
+		return nil
+	}
+	var pending []db.Runner
+	for _, rn := range runners {
+		switch rn.Phase {
+		case "pending":
+			pending = append(pending, rn)
+		case agentapi.PhaseStarting, agentapi.PhaseIdle:
+			if !slices.ContainsFunc(*removals, func(r removal) bool { return r.runner.Name == rn.Name }) {
+				*removals = append(*removals, removal{rn, endPaused})
+			}
+		}
+	}
+	var settled []db.Runner
+	if err := w.tx(ctx, func(q *db.Queries, rev, now int64) error {
+		for _, rn := range pending {
+			n, err := q.CancelPendingRunner(ctx, db.CancelPendingRunnerParams{EndReason: endPaused, Now: now, Revision: rev, Name: rn.Name})
+			if err != nil {
+				return err
+			}
+			if n > 0 {
+				w.passEnded[rn.Name] = true
+			}
+		}
+		var err error
+		settled, err = q.SettleExitsOf(ctx, db.SettleExitsOfParams{ScaleSet: w.name, Since: now - settleWindow.Milliseconds()})
+		return err
+	}); err != nil {
+		return err
+	}
+	if w.breakers != nil {
+		for _, rn := range settled {
+			w.breakers.takeBack(rn)
+		}
 	}
 	return nil
 }
@@ -1013,7 +1207,7 @@ func (w *worker) scale(ctx context.Context, runners []db.Runner, leaving map[str
 	w.sessionMu.RLock()
 	defer w.sessionMu.RUnlock()
 	w.mu.Lock()
-	stats, live := w.stats, w.sess != nil
+	stats, live := w.stats, w.sess != nil && !w.paused
 	w.mu.Unlock()
 	if !live || stats == nil {
 		// Without a session the counts are stale: change nothing.
@@ -1466,7 +1660,7 @@ func (w *worker) saveStatus(ctx context.Context) {
 	}
 	w.mu.Lock()
 	st := workerStatus{
-		Listening: w.sess != nil && w.stats != nil, ScaleSetID: w.scaleSetID, Phases: map[string]int64{},
+		Listening: w.sess != nil && w.stats != nil && !w.paused, ScaleSetID: w.scaleSetID, Phases: map[string]int64{},
 		Listener: w.listenErr, LastError: w.lastErr, LabelsOnGitHub: w.labelsOnGitHub,
 	}
 	if w.stats != nil {

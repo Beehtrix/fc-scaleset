@@ -44,6 +44,12 @@ type fakeGitHub struct {
 	lookupErr error
 	onLookup  func()
 	sess      *fakeSession
+	// opened counts the sessions opened, and openErr fails opening one.
+	opened  int
+	openErr error
+	// onJIT, if set, runs during each JIT config request, and onOpen
+	// while a session opens.
+	onJIT, onOpen func()
 }
 
 func newFakeGitHub() *fakeGitHub {
@@ -83,8 +89,11 @@ func (g *fakeGitHub) GenerateJitRunnerConfig(ctx context.Context, s *scaleset.Ru
 		return nil, err
 	}
 	g.mu.Lock()
-	block := g.jitBlocks
+	block, on := g.jitBlocks, g.onJIT
 	g.mu.Unlock()
+	if on != nil {
+		on()
+	}
 	if block {
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -174,6 +183,13 @@ func (g *fakeGitHub) SetSystemInfo(scaleset.SystemInfo) {}
 func (g *fakeGitHub) openSession(context.Context, int, string) (session, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.opened++
+	if g.onOpen != nil {
+		g.onOpen()
+	}
+	if g.openErr != nil {
+		return nil, g.openErr
+	}
 	return g.sess, nil
 }
 
@@ -185,6 +201,8 @@ type fakeSession struct {
 	acquired []int64
 	deleted  []int
 	closed   bool
+	// closeBlock, if set, makes Close wait until it's closed.
+	closeBlock chan struct{}
 }
 
 func newFakeSession(assigned int) *fakeSession {
@@ -220,6 +238,9 @@ func (s *fakeSession) Session() scaleset.RunnerScaleSetSession {
 }
 
 func (s *fakeSession) Close(context.Context) error {
+	if s.closeBlock != nil {
+		<-s.closeBlock
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
@@ -1087,5 +1108,134 @@ func TestTheSessionEndsOnlyAfterScalingWrites(t *testing.T) {
 	<-ended
 	if p := h.phases(); p["pending"] != 2 {
 		t.Fatalf("phases %v", p)
+	}
+}
+
+func TestAPausedScaleSetEmpties(t *testing.T) {
+	h := newWorkerHarness(t, nil)
+	h.w.breakers = newBreakers(slog.New(slog.DiscardHandler), func() time.Time { return h.now })
+	a := h.join("fsn1-01")
+	for _, name := range []string{"fc-idle", "fc-taken", "fc-busy", "fc-exited"} {
+		h.registering(a, name)
+	}
+	h.live(4)
+	h.reconcile() // registers all four
+	ctx := context.Background()
+	now := h.now.UnixMilli()
+	h.tx(func(q *db.Queries, rev int64) error {
+		for _, name := range []string{"fc-idle", "fc-taken", "fc-busy"} {
+			if _, err := q.MarkIdle(ctx, db.MarkIdleParams{Now: now, Revision: rev, Name: name}); err != nil {
+				return err
+			}
+		}
+		if _, err := q.MarkBusy(ctx, db.MarkBusyParams{Now: now, Revision: rev, Name: "fc-busy"}); err != nil {
+			return err
+		}
+		// It took a job as the scale set was paused, so no message says so.
+		if _, err := q.StopRunner(ctx, db.StopRunnerParams{EndReason: endExited, Now: now, Revision: rev, Name: "fc-exited"}); err != nil {
+			return err
+		}
+		return q.InsertRunner(ctx, db.InsertRunnerParams{Name: "fc-pending", ScaleSet: "linux", VCPUs: 2, MemoryMiB: 4096, DiskGiB: 20, CreatedAt: now})
+	})
+	// fc-taken was just given a job: GitHub refuses.
+	h.gh.removeErr[h.gh.runners["fc-taken"]] = fmt.Errorf("refused: %w", scaleset.JobStillRunningError)
+	setPaused(t, h, true)
+	h.reconcile()
+
+	if rn := h.runner("fc-pending"); rn.Phase != agentapi.PhaseTerminated || rn.EndReason != endPaused {
+		t.Fatalf("fc-pending: %s %q", rn.Phase, rn.EndReason)
+	}
+	if rn := h.runner("fc-idle"); rn.Phase != agentapi.PhaseStopping || rn.EndReason != endPaused || rn.Registration != "removed" {
+		t.Fatalf("fc-idle: %s %q %s", rn.Phase, rn.EndReason, rn.Registration)
+	}
+	if rn := h.runner("fc-taken"); rn.Phase != agentapi.PhaseIdle {
+		t.Fatalf("a runner GitHub refused to remove is %s", rn.Phase)
+	}
+	if rn := h.runner("fc-busy"); rn.Phase != agentapi.PhaseBusy {
+		t.Fatalf("a busy runner is %s", rn.Phase)
+	}
+	if rn := h.runner("fc-exited"); rn.EndReason != endCompleted {
+		t.Fatalf("an exit while paused ended as %q", rn.EndReason)
+	}
+	h.w.breakers.mu.Lock()
+	_, settled := h.w.breakers.settled["fc-exited"]
+	h.w.breakers.mu.Unlock()
+	if !settled {
+		t.Fatal("the breakers weren't told the exit was a short job")
+	}
+	if p := h.phases(); p["pending"] != 0 || p["registering"] != 0 {
+		t.Fatalf("runners added while paused: %v", p)
+	}
+}
+
+func TestPausingWaitsForScalingWrites(t *testing.T) {
+	h := newWorkerHarness(t, nil)
+	h.live(2)
+	paused := make(chan struct{})
+	h.w.afterScaleCheck = func() {
+		h.w.afterScaleCheck = nil
+		go func() {
+			setPaused(t, h, true)
+			close(paused)
+		}()
+		select {
+		case <-paused:
+			t.Error("pausing didn't wait for scaling's writes")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	h.reconcile()
+	<-paused
+	// Added before the pause, and cancelled by it.
+	h.reconcile()
+	if p := h.phases(); p["pending"] != 0 {
+		t.Fatalf("phases %v", p)
+	}
+}
+
+func TestARunnerRegisteredAfterAPauseIsntPublished(t *testing.T) {
+	h := newWorkerHarness(t, nil)
+	a := h.join("fsn1-01")
+	h.registering(a, "fc-1")
+	h.live(1)
+	h.gh.onJIT = func() {
+		h.gh.onJIT = nil
+		setPaused(t, h, true)
+	}
+	h.w.reconcile(context.Background())
+	if rn := h.runner("fc-1"); rn.Phase == agentapi.PhaseStarting || rn.Registration != "removed" {
+		t.Fatalf("fc-1 is %s, registration %s", rn.Phase, rn.Registration)
+	}
+}
+
+func TestAPausedSessionStaysOverWhenResumedBeforeItWindsDown(t *testing.T) {
+	h := newWorkerHarness(t, nil)
+	h.live(1)
+	// A listener runs, and takes a while to stop.
+	h.w.mu.Lock()
+	h.w.stopListener = func() {}
+	h.w.mu.Unlock()
+	setPaused(t, h, true)
+	setPaused(t, h, false)
+	if h.w.listening() {
+		t.Fatal("the paused session looks live again")
+	}
+}
+
+func TestAListenerStoppedAsItOpensDoesntPublishItsSession(t *testing.T) {
+	h := newWorkerHarness(t, nil)
+	logs := &messageLog{}
+	h.w.logger = slog.New(logs)
+	h.gh.sess = newFakeSession(0)
+	ctx, cancel := context.WithCancel(context.Background())
+	// Paused as the session opens.
+	h.gh.onOpen = cancel
+	if err := h.w.listenOnce(ctx); err == nil {
+		t.Fatal("no error")
+	}
+	logs.mu.Lock()
+	defer logs.mu.Unlock()
+	if slices.Contains(logs.messages, "listening for jobs") {
+		t.Fatal("a session opened after the listener was stopped was published")
 	}
 }
