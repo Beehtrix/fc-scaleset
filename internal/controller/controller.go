@@ -1,0 +1,383 @@
+package controller
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"log/slog"
+	"maps"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/actions/scaleset"
+
+	"github.com/pipelineorbit/fc-scaleset/internal/agentapi"
+	"github.com/pipelineorbit/fc-scaleset/internal/store"
+	"github.com/pipelineorbit/fc-scaleset/internal/store/db"
+)
+
+// DefaultAdminSocket is where ctl reaches the running controller.
+const DefaultAdminSocket = "/run/fc-scaleset-controller/controller.sock"
+
+// requestTimeout bounds handling any agent request but a long poll's wait
+// (docs/design/04-agent-protocol.md#limits).
+const requestTimeout = 15 * time.Second
+
+// Options are what the controller needs beyond its configuration file.
+type Options struct {
+	Logger  *slog.Logger
+	Version string
+	// AdminSocket is DefaultAdminSocket if empty.
+	AdminSocket string
+
+	// Tests replace these: how a scale set's GitHub client is made, how
+	// image manifests are fetched, and a hook told the agent API's
+	// address once it's listening.
+	newGitHub func(g GitHubConfig, url string) (gitHubAPI, string, error)
+	fetch     fetchManifest
+	listening func(agentAPI string)
+}
+
+// Run runs the controller until ctx ends: the agent API, the fleet and
+// scheduler, a worker per scale set, the image resolver, and the admin
+// socket.
+func Run(ctx context.Context, cfg *Config, opts Options) error {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	if opts.AdminSocket == "" {
+		opts.AdminSocket = DefaultAdminSocket
+	}
+	if opts.newGitHub == nil {
+		opts.newGitHub = func(g GitHubConfig, url string) (gitHubAPI, string, error) {
+			return newGitHubClient(g, url, opts.Version, logger.With("github", g.Name))
+		}
+	}
+	if opts.fetch == nil {
+		opts.fetch = remoteManifest
+	}
+
+	st, err := store.Open(ctx, cfg.StateDir, store.Options{Logger: logger})
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := ensureRevision(ctx, st); err != nil {
+		return err
+	}
+	tlsConf, caDER, err := agentTLS(ctx, st, cfg.Agents, time.Now)
+	if err != nil {
+		return err
+	}
+	if err := syncScaleSets(ctx, st, cfg.ScaleSets); err != nil {
+		return err
+	}
+
+	srv := newAgentServer(st, logger.With("component", "agents"))
+	sched := newScheduler(srv, cfg.Scheduling.Strategy)
+	sched.logger = logger.With("component", "scheduler")
+	resolver := &imageResolver{store: st, fetch: opts.fetch, notify: srv.notify, logger: logger.With("component", "images"), now: time.Now}
+	workers := map[string]*worker{}
+	owner, _ := os.Hostname()
+	githubs := map[string]GitHubConfig{}
+	for _, g := range cfg.GitHub {
+		githubs[g.Name] = g
+	}
+	for _, ss := range cfg.ScaleSets {
+		gh, caCerts, err := opts.newGitHub(githubs[ss.GitHub], ss.URL)
+		if err != nil {
+			return fmt.Errorf("scale set %s: %w", ss.Name, err)
+		}
+		workers[ss.Name] = newWorker(ss, gh, caCerts, workerDeps{
+			store: st, jit: srv.jit, notify: srv.notify, logger: logger.With("component", "worker"),
+			wakeScheduler: sched.wake, version: opts.Version, owner: "fc-scaleset@" + owner,
+		})
+	}
+
+	// Who wakes whom.
+	wakeWorker := func(name string) {
+		if w := workers[name]; w != nil {
+			w.wake()
+		}
+	}
+	sched.listening = func(name string) bool { w := workers[name]; return w != nil && w.listening() }
+	sched.placed = wakeWorker
+	srv.fleet.wake = func(name string) {
+		wakeWorker(name)
+		sched.wake()
+	}
+	srv.reported = sched.wake
+	srv.images = sched.imagesFor
+	srv.firecracker = func() string { return cfg.Firecracker.Version }
+	resolver.rolledOut = func(string) { sched.wake() }
+
+	agentLn, err := net.Listen("tcp", cfg.Agents.Listen)
+	if err != nil {
+		return fmt.Errorf("failed to listen for agents: %w", err)
+	}
+	agentHTTP := &http.Server{
+		Handler:           srv.handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       requestTimeout,
+		// Long enough for a long poll's whole wait.
+		WriteTimeout: agentapi.MaxWait + 20*time.Second,
+		IdleTimeout:  2 * time.Minute,
+		ErrorLog:     log.New(slogWriter{logger.With("component", "agent-api")}, "", 0),
+	}
+	adminLn, err := listenAdmin(opts.AdminSocket)
+	if err != nil {
+		agentLn.Close()
+		return err
+	}
+	adminHTTP := &http.Server{Handler: adminHandler(st, caDER, logger), ReadHeaderTimeout: 10 * time.Second}
+
+	runCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+	defer stop()
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	wg.Go(func() {
+		if err := agentHTTP.Serve(tls.NewListener(agentLn, tlsConf)); !errors.Is(err, http.ErrServerClosed) {
+			errs <- fmt.Errorf("the agent API stopped: %w", err)
+		}
+	})
+	wg.Go(func() {
+		if err := adminHTTP.Serve(adminLn); !errors.Is(err, http.ErrServerClosed) {
+			errs <- fmt.Errorf("the admin socket stopped: %w", err)
+		}
+	})
+	wg.Go(func() { sched.run(runCtx) })
+	wg.Go(func() {
+		resolver.run(runCtx, func() []ScaleSetConfig { return cfg.ScaleSets }, nil)
+	})
+	for _, w := range workers {
+		wg.Go(func() { w.run(runCtx) })
+	}
+	logger.Info("the controller is running", "agentAPI", agentLn.Addr().String(), "scaleSets", len(workers), "adminSocket", opts.AdminSocket)
+	if opts.listening != nil {
+		opts.listening(agentLn.Addr().String())
+	}
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case runErr = <-errs:
+	}
+	logger.Info("the controller is stopping")
+	// Waiting polls answer at once, then the servers stop taking requests,
+	// then the loops end.
+	srv.shutdown()
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	// Connections still open at the deadline are closed, so no handler
+	// outlives the store.
+	if err := agentHTTP.Shutdown(shutdownCtx); err != nil {
+		_ = agentHTTP.Close()
+	}
+	if err := adminHTTP.Shutdown(shutdownCtx); err != nil {
+		_ = adminHTTP.Close()
+	}
+	stop()
+	// The admin listener removed its socket when it closed: removing the
+	// path again could take a newer controller's.
+	wg.Wait()
+	return runErr
+}
+
+// syncScaleSets writes the configured scale sets to the database, and
+// marks the ones that left the configuration removed. A scale set with
+// runners keeps its identity on GitHub and stays configured: cleaning its
+// runners up needs both (docs/design/02-controller.md#configuration).
+func syncScaleSets(ctx context.Context, st *store.Store, scaleSets []ScaleSetConfig) error {
+	return st.Tx(ctx, func(q *db.Queries) error {
+		rows, err := q.ListScaleSets(ctx)
+		if err != nil {
+			return err
+		}
+		counts, err := q.CountRunnersByPhase(ctx)
+		if err != nil {
+			return err
+		}
+		active := map[string]int64{}
+		for _, c := range counts {
+			active[c.ScaleSet] += c.Runners
+		}
+		pending, err := q.PendingRunners(ctx)
+		if err != nil {
+			return err
+		}
+		stored := map[string]db.ScaleSet{}
+		for _, row := range rows {
+			stored[row.Name] = row
+		}
+		now := st.Now()
+		configured := map[string]bool{}
+		var errs []error
+		for _, ss := range scaleSets {
+			configured[ss.Name] = true
+			if row, ok := stored[ss.Name]; ok && active[ss.Name] > 0 {
+				var old ScaleSetConfig
+				if err := json.Unmarshal([]byte(row.Config), &old); err != nil {
+					return fmt.Errorf("failed to read scale set %s's stored configuration: %w", ss.Name, err)
+				}
+				if changed := identityChanges(old, ss); len(changed) > 0 {
+					errs = append(errs, fmt.Errorf("scale set %s: %s can't change while it has runners (%d): %s, then change it, or add the new one under another name",
+						ss.Name, strings.Join(changed, ", "), active[ss.Name], drainAdvice))
+					continue
+				}
+			}
+			raw, err := json.Marshal(ss)
+			if err != nil {
+				return err
+			}
+			if err := q.UpsertScaleSet(ctx, db.UpsertScaleSetParams{Name: ss.Name, Config: string(raw), Now: now}); err != nil {
+				return err
+			}
+			// A new shape is for new runners. Pending ones haven't started,
+			// and one of a shape no server prepares its image for would
+			// never be placed: they make way for runners of the new shape.
+			for _, rn := range pending {
+				if rn.ScaleSet != ss.Name || sameShape(rn, ss) {
+					continue
+				}
+				rev, err := q.NextRevision(ctx)
+				if err != nil {
+					return err
+				}
+				if _, err := q.CancelPendingRunner(ctx, db.CancelPendingRunnerParams{EndReason: endReconfigured, Now: now, Revision: rev, Name: rn.Name}); err != nil {
+					return err
+				}
+			}
+		}
+		for _, row := range rows {
+			if configured[row.Name] || row.RemovedAt != nil {
+				continue
+			}
+			// Nothing drains a removed scale set yet (step 5 of
+			// docs/design/11-migration-and-plan.md), so one with runners
+			// stays until they're gone.
+			if active[row.Name] > 0 {
+				errs = append(errs, fmt.Errorf("scale set %s can't be removed while it has runners (%d): %s, then remove it",
+					row.Name, active[row.Name], drainAdvice))
+				continue
+			}
+			if _, err := q.MarkScaleSetRemoved(ctx, db.MarkScaleSetRemovedParams{Now: now, Name: row.Name}); err != nil {
+				return err
+			}
+		}
+		return errors.Join(errs...)
+	})
+}
+
+// drainAdvice is how to empty a scale set: maxRunners can't be 0.
+const drainAdvice = "start it with the previous configuration, stop sending it jobs, set minRunners to 0 and idleTimeout above 0, and wait for its runners to finish"
+
+// sameShape reports whether a pending runner is what the scale set would
+// make now.
+func sameShape(rn db.Runner, ss ScaleSetConfig) bool {
+	return rn.Image == ss.Image && rn.VCPUs == int64(ss.VCPUs) && rn.MemoryMiB == int64(ss.MemoryMiB) &&
+		rn.DiskGiB == int64(ss.DiskGiB) && rn.BootArgs == ss.BootArgs
+}
+
+// identityChanges lists what changed of a scale set's identity on GitHub,
+// which its runners' registrations belong to.
+func identityChanges(old, cur ScaleSetConfig) []string {
+	var changed []string
+	group := func(g string) string {
+		if g == "" {
+			return scaleset.DefaultRunnerGroup
+		}
+		return g
+	}
+	if old.URL != cur.URL {
+		changed = append(changed, "url")
+	}
+	if old.GitHub != cur.GitHub {
+		changed = append(changed, "github")
+	}
+	if group(old.RunnerGroup) != group(cur.RunnerGroup) {
+		changed = append(changed, "runnerGroup")
+	}
+	if old.GitHubName() != cur.GitHubName() {
+		changed = append(changed, "scaleSetName")
+	}
+	return changed
+}
+
+// withRequestTimeout gives every agent request the protocol's 15 seconds
+// of handling, not counting a long poll's wait, and answers 503
+// unavailable after that. The answer is buffered and sent once the
+// handler returns, so a handler that waits on a lock past its context, or
+// a slow reader, can't hold a request longer.
+func withRequestTimeout(h http.Handler, timeout time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		budget := timeout
+		if r.URL.Path == agentapi.PathAssignments {
+			if wait, err := time.ParseDuration(r.URL.Query().Get("wait")); err == nil && wait > 0 {
+				budget += min(wait, agentapi.MaxWait)
+			}
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), budget)
+		defer cancel()
+		buf := &bufferedResponse{header: http.Header{}}
+		done := make(chan any, 1)
+		go func() {
+			defer func() { done <- recover() }()
+			h.ServeHTTP(buf, r.WithContext(ctx))
+		}()
+		select {
+		case p := <-done:
+			if p != nil {
+				panic(p)
+			}
+			buf.writeTo(w)
+		case <-ctx.Done():
+			// The handler goes on alone; what it writes is dropped.
+			agentapi.WriteError(w, http.StatusServiceUnavailable, agentapi.CodeUnavailable, "the request took too long", 5*time.Second)
+		}
+	})
+}
+
+// bufferedResponse holds an answer until it's sent whole.
+type bufferedResponse struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func (b *bufferedResponse) Header() http.Header { return b.header }
+
+func (b *bufferedResponse) WriteHeader(status int) {
+	if b.status == 0 {
+		b.status = status
+	}
+}
+
+func (b *bufferedResponse) Write(p []byte) (int, error) {
+	b.WriteHeader(http.StatusOK)
+	return b.body.Write(p)
+}
+
+func (b *bufferedResponse) writeTo(w http.ResponseWriter) {
+	maps.Copy(w.Header(), b.header)
+	b.WriteHeader(http.StatusOK)
+	w.WriteHeader(b.status)
+	_, _ = w.Write(b.body.Bytes())
+}
+
+// slogWriter sends the HTTP server's own messages, mostly TLS handshake
+// failures, to the log at debug level.
+type slogWriter struct{ logger *slog.Logger }
+
+func (s slogWriter) Write(p []byte) (int, error) {
+	s.logger.Debug(string(p))
+	return len(p), nil
+}

@@ -1,0 +1,246 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func shortDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "fcs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+func TestTheAdminSocketIsPrivate(t *testing.T) {
+	path := filepath.Join(shortDir(t), "run", "c.sock")
+	// A socket left behind by a controller that stopped uncleanly.
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.(*net.UnixListener).SetUnlinkOnClose(false)
+	stale.Close()
+
+	ln, err := listenAdmin(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	for p, want := range map[string]os.FileMode{filepath.Dir(path): 0o700, path: 0o600} {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s is %#o, want %#o", p, got, want)
+		}
+	}
+}
+
+func TestTheAdminSocketMakesItsDirectory(t *testing.T) {
+	path := filepath.Join(shortDir(t), "a", "b", "c.sock")
+	ln, err := listenAdmin(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	if info, err := os.Stat(filepath.Dir(path)); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("%v %v", info.Mode(), err)
+	}
+}
+
+func TestTheAdminSocketNeedsAPrivateDirectory(t *testing.T) {
+	// Such as /run or /tmp: never made private, which would lock others out.
+	shared := filepath.Join(shortDir(t), "shared")
+	if err := os.Mkdir(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := listenAdmin(filepath.Join(shared, "c.sock")); err == nil || !strings.Contains(err.Error(), "mode 0700") {
+		t.Fatalf("got %v", err)
+	}
+	if info, _ := os.Stat(shared); info.Mode().Perm() != 0o755 {
+		t.Fatalf("the directory's mode changed to %#o", info.Mode().Perm())
+	}
+	if _, err := os.Lstat(filepath.Join(shared, "c.sock")); err == nil {
+		t.Fatal("a socket was made")
+	}
+}
+
+func TestTheAdminSocketLeavesALiveOneAlone(t *testing.T) {
+	path := filepath.Join(shortDir(t), "c.sock")
+	live, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	if _, err := listenAdmin(path); err == nil || !strings.Contains(err.Error(), "another controller is listening") {
+		t.Fatalf("got %v", err)
+	}
+	// Still the first one's.
+	go func() {
+		if c, err := live.Accept(); err == nil {
+			c.Close()
+		}
+	}()
+	c, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatalf("the live socket was replaced: %v", err)
+	}
+	c.Close()
+}
+
+func TestTheAdminSocketLeavesOtherFilesAlone(t *testing.T) {
+	path := filepath.Join(shortDir(t), "c.sock")
+	if err := os.WriteFile(path, []byte("important"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := listenAdmin(path); err == nil || !strings.Contains(err.Error(), "isn't a socket") {
+		t.Fatalf("got %v", err)
+	}
+	if raw, _ := os.ReadFile(path); string(raw) != "important" {
+		t.Fatal("the file was replaced")
+	}
+}
+
+func TestJoinTokenRequestsAreChecked(t *testing.T) {
+	ok := JoinTokenRequest{Uses: 1, TTL: "1h", Labels: map[string]string{"pool": "large"}, Dedicated: []string{"pool"}}
+	if _, err := ok.check(); err != nil {
+		t.Fatal(err)
+	}
+	// Whatever a scale set's serverLabels may ask for.
+	long := strings.Repeat("a", 64)
+	for _, labels := range []map[string]string{{"_pool": "large"}, {".a": "-b"}, {long: long}} {
+		if _, err := (JoinTokenRequest{Uses: 1, TTL: "1h", Labels: labels}).check(); err != nil {
+			t.Errorf("%v: %v", labels, err)
+		}
+		if !validLabel.MatchString(slices.Collect(maps.Keys(labels))[0]) {
+			t.Errorf("%v: the config would reject it", labels)
+		}
+	}
+	for name, req := range map[string]JoinTokenRequest{
+		"no uses":                  {Uses: 0, TTL: "1h"},
+		"too many uses":            {Uses: 1001, TTL: "1h"},
+		"too short":                {Uses: 1, TTL: "30s"},
+		"too long":                 {Uses: 1, TTL: "31d"},
+		"not a duration":           {Uses: 1, TTL: "soon"},
+		"a bad label":              {Uses: 1, TTL: "1h", Labels: map[string]string{"po ol": "x"}},
+		"dedicated to a non-label": {Uses: 1, TTL: "1h", Dedicated: []string{"pool"}},
+		"an empty label value":     {Uses: 1, TTL: "1h", Labels: map[string]string{"pool": ""}},
+		"a label too long":         {Uses: 1, TTL: "1h", Labels: map[string]string{strings.Repeat("a", 65): "x"}},
+	} {
+		if _, err := req.check(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestTheAdminClientReadsALargeFleet(t *testing.T) {
+	path := filepath.Join(shortDir(t), "c.sock")
+	ln, err := listenAdmin(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Over the 4 MiB the client used to stop at.
+	facts := json.RawMessage(`{"pad":"` + strings.Repeat("x", 4<<10) + `"}`)
+	want := make([]ServerInfo, 1500)
+	for i := range want {
+		want[i] = ServerInfo{Name: fmt.Sprintf("s%d", i), Facts: facts}
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(want)
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+	got, err := NewAdminClient(path).Servers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(want) || got[len(got)-1].Name != "s1499" {
+		t.Fatalf("got %d servers", len(got))
+	}
+}
+
+func TestOnlyOneControllerTakesTheAdminSocket(t *testing.T) {
+	// Every start that finds the socket stale waits, so the others catch up.
+	adminProbed = func() { time.Sleep(20 * time.Millisecond) }
+	defer func() { adminProbed = nil }()
+	for round := range 5 {
+		path := filepath.Join(shortDir(t), "c.sock")
+		stale, err := net.Listen("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stale.(*net.UnixListener).SetUnlinkOnClose(false)
+		stale.Close()
+
+		const starts = 8
+		results := make(chan net.Listener, starts)
+		var ready sync.WaitGroup
+		ready.Add(starts)
+		begin := make(chan struct{})
+		for range starts {
+			go func() {
+				ready.Done()
+				<-begin
+				ln, err := listenAdmin(path)
+				if err != nil {
+					ln = nil
+				}
+				results <- ln
+			}()
+		}
+		ready.Wait()
+		close(begin)
+		var winners []net.Listener
+		for range starts {
+			if ln := <-results; ln != nil {
+				winners = append(winners, ln)
+			}
+		}
+		if len(winners) != 1 {
+			for _, ln := range winners {
+				ln.Close()
+			}
+			t.Fatalf("round %d: %d controllers listen", round, len(winners))
+		}
+		// The socket is the winner's.
+		go func() {
+			if c, err := winners[0].Accept(); err == nil {
+				c.Close()
+			}
+		}()
+		c, err := net.Dial("unix", path)
+		if err != nil {
+			t.Fatalf("round %d: the winner's socket is gone: %v", round, err)
+		}
+		c.Close()
+		winners[0].Close()
+		// Closing it lets the next controller start.
+		ln, err := listenAdmin(path)
+		if err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		ln.Close()
+	}
+}

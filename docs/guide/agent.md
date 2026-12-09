@@ -1,8 +1,8 @@
 # The agent
 
 ::: warning Preview
-The agent is being built ([status](/guide/roadmap)). It needs a controller,
-which comes in step 4, so you can't run it on its own yet. Today's single
+The agent is being built ([status](/guide/roadmap)). It needs a
+[controller](/guide/controller), which is a preview too. Today's single
 service, in the [README](https://github.com/pipelineorbit/fc-scaleset#readme),
 is what runs runners now.
 :::
@@ -92,6 +92,26 @@ guests, link-local addresses or the controller.
   what images and the host's other files take, times `diskOvercommit`.
 
 ## Running it
+
+Until `host/install.sh` does it ([status](/guide/roadmap)), prepare the
+server by hand: a 64-bit x86 Linux with KVM and cgroup v2, the tools in
+[What it checks](#what-it-checks), and the user that prepares images.
+
+```sh
+sudo useradd --system --no-create-home --home-dir / --shell /usr/sbin/nologin fcs-image
+sudo install -m 0755 fc-scaleset /usr/local/bin/
+sudo install -m 0644 host/fc-scaleset-agent.service /etc/systemd/system/
+```
+
+Write the configuration, put the join token from
+`fc-scaleset ctl join-token create` in its `joinTokenFile` (mode 0600), and
+start it:
+
+```sh
+sudo systemctl enable --now fc-scaleset-agent
+```
+
+To run it in the foreground instead:
 
 ```sh
 sudo fc-scaleset agent --config /etc/fc-scaleset/agent.yaml
