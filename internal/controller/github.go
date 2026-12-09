@@ -20,6 +20,7 @@ type gitHubAPI interface {
 	GetRunnerScaleSet(ctx context.Context, runnerGroupID int, name string) (*scaleset.RunnerScaleSet, error)
 	CreateRunnerScaleSet(ctx context.Context, rs *scaleset.RunnerScaleSet) (*scaleset.RunnerScaleSet, error)
 	UpdateRunnerScaleSet(ctx context.Context, id int, rs *scaleset.RunnerScaleSet) (*scaleset.RunnerScaleSet, error)
+	DeleteRunnerScaleSet(ctx context.Context, id int) error
 	GenerateJitRunnerConfig(ctx context.Context, setting *scaleset.RunnerScaleSetJitRunnerSetting, scaleSetID int) (*scaleset.RunnerScaleSetJitRunnerConfig, error)
 	GetRunnerByName(ctx context.Context, name string) (*scaleset.RunnerReference, error)
 	RemoveRunner(ctx context.Context, runnerID int64) error
@@ -118,7 +119,7 @@ func newGitHubClient(g GitHubConfig, url, version string, logger *slog.Logger) (
 }
 
 func newScalesetClient(g GitHubConfig, url, version string, logger *slog.Logger, httpCfg scaleset.HTTPClientConfig) (*scaleset.Client, error) {
-	opts := []scaleset.HTTPOption{scaleset.WithLogger(logger), scaleset.WithHTTPClient(scaleset.NewHTTPClient(httpCfg))}
+	opts := []scaleset.HTTPOption{scaleset.WithLogger(logger), scaleset.WithHTTPClient(observedHTTPClient{scaleset.NewHTTPClient(httpCfg)})}
 	info := systemInfo(version, 0)
 	if g.App != nil {
 		key, err := os.ReadFile(g.App.PrivateKeyFile)
@@ -156,4 +157,15 @@ func newScalesetClient(g GitHubConfig, url, version string, logger *slog.Logger,
 // gone reports whether GitHub says a runner doesn't exist.
 func gone(err error) bool {
 	return errors.Is(err, scaleset.NotFoundError) || errors.Is(err, scaleset.RunnerNotFoundError)
+}
+
+func runnerGroupID(ctx context.Context, gh gitHubAPI, name string) (int, error) {
+	if name == "" || name == scaleset.DefaultRunnerGroup {
+		return 1, nil
+	}
+	group, err := gh.GetRunnerGroupByName(ctx, name)
+	if err != nil {
+		return 0, fmt.Errorf("failed to find runner group %s: %w", name, err)
+	}
+	return group.ID, nil
 }

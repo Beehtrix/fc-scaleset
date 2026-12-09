@@ -56,18 +56,21 @@ Other errors do quote the value they're about, such as a name, a label or a
 listen address, so keep secrets in the credential files, never in the
 configuration itself.
 
-The controller reads the file when it starts; it doesn't reload it yet. A
-start refuses two changes while a scale set still has runners, because
-cleaning them up needs the scale set as it was:
+The controller reads the file when it starts; it doesn't reload it yet.
+A start refuses a change to `url`, `github`, `runnerGroup` or `scaleSetName`
+while the scale set has runners, because cleaning them up needs the old
+identity. Remove the scale set from the file and restart, wait until it
+drains (`ctl runners --scale-set <name>` is empty), then add it back with
+the new identity, or add the new one under another name.
 
-- changing its `url`, `github`, `runnerGroup` or `scaleSetName`;
-- removing it. Draining a removed scale set comes with the
-  [failure handling](/guide/roadmap) step.
-
-To make either change, empty the scale set first: with its current
-configuration, stop sending it jobs (change or disable the workflows that
-use its labels), set `minRunners` to 0 and `idleTimeout` above 0, restart,
-and wait until its runners have finished. Then make the change.
+A removed scale set drains with its stored configuration. Keep its
+`github` entry until its runners are gone: a start refuses to lose that
+entry while it still needs it. If the credentials no longer work, keep
+the entry long enough to start the controller and use
+[`ctl scaleset forget`](#removing-a-scale-set).
+An entry also stays bound to the host of its retained scale sets, even
+drained ones: don't reuse it for another GitHub host until those rows have
+been deleted or forgotten.
 
 ## Running it
 
@@ -175,6 +178,44 @@ it was being removed. A paused scale set stays paused across restarts.
 `resume` opens the session again, and scaling adds the runners it needs.
 `ctl scalesets` shows which are paused, and each change is logged and
 recorded as an event.
+
+## Removing a scale set
+
+Remove it from `scaleSets` and restart the controller. Its worker uses the
+stored configuration to drain it: it opens no message session, cancels
+pending runners, removes starting and idle runners through GitHub first,
+and lets busy ones finish. A runner that took a job just before removal
+also finishes. Registration lookups and cleanup keep running.
+
+```sh
+sudo fc-scaleset ctl scalesets
+sudo fc-scaleset ctl runners --scale-set linux
+# Once no runners remain:
+sudo fc-scaleset ctl scaleset delete linux
+```
+
+`delete` requires the scale set to be out of the config and drained. It
+looks it up on GitHub by its stored URL, runner group and name, rather than
+trusting a cached ID, and deletes it there before deleting the local row.
+If another local scale set shares that remote identity, deletion is
+refused: forget the removed row instead. A missing remote set or runner
+group counts as already deleted. Authentication failures, including a
+token endpoint's 404, keep the local row, as do other GitHub failures, so
+the command can be retried. Runner history stays.
+
+For cleanup that can't finish, such as revoked credentials, use
+`ctl scaleset forget linux`. It requires the scale set to be out of the
+config, but doesn't contact GitHub. It stops its runners, **busy ones
+too**, and drops the scale set row and its breakers. MicroVMs keep holding
+their room until the agents report them gone. The scale set and remaining
+registrations stay on GitHub; clean them up there. Both commands record
+an event.
+
+If a removed set's GitHub client can't start, such as with an empty token
+file, its cleanup is blocked, but the admin API and unrelated sets stay
+up. `ctl scalesets --json` shows the error, and an event records it. Fix
+the credential file and restart to resume cleanup, or forget the set.
+A configured set's client failure still refuses the start.
 
 ## What happens to a job
 

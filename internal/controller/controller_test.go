@@ -3,6 +3,8 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/pipelineorbit/fc-scaleset/internal/agentapi"
 	"github.com/pipelineorbit/fc-scaleset/internal/image"
+	"github.com/pipelineorbit/fc-scaleset/internal/store"
 	"github.com/pipelineorbit/fc-scaleset/internal/store/db"
 )
 
@@ -34,6 +37,10 @@ type e2eController struct {
 }
 
 func startController(t *testing.T) *e2eController {
+	return startControllerWith(t, nil)
+}
+
+func startControllerWith(t *testing.T, prepare func(*Config), configure ...func(*Options)) *e2eController {
 	t.Helper()
 	dir := t.TempDir()
 	token := filepath.Join(dir, "token")
@@ -59,6 +66,9 @@ scaleSets:
 `)), known)
 	require.NoError(t, err)
 
+	if prepare != nil {
+		prepare(cfg)
+	}
 	// Unix socket paths are short, so not under the test's long temp dir.
 	sockDir, err := os.MkdirTemp("", "fcs")
 	require.NoError(t, err)
@@ -70,15 +80,19 @@ scaleSets:
 	ctx, cancel := context.WithCancel(context.Background())
 	c.cancel = cancel
 	socket := filepath.Join(sockDir, "c.sock")
+	opts := Options{
+		Logger: slog.New(slog.DiscardHandler), Version: "test", AdminSocket: socket,
+		newGitHub: func(GitHubConfig, string) (gitHubAPI, string, error) { return c.gh, "", nil },
+		fetch: func(context.Context, string) (ocispec.Descriptor, *image.Manifest, error) {
+			return ocispec.Descriptor{Digest: digest.Digest(sha('a'))}, &image.Manifest{ContractVersion: 1, Rootfs: image.Layer{Uncompressed: 1 << 30}}, nil
+		},
+		listening: func(addr string) { listening <- addr },
+	}
+	for _, change := range configure {
+		change(&opts)
+	}
 	go func() {
-		c.done <- Run(ctx, cfg, Options{
-			Logger: slog.New(slog.DiscardHandler), Version: "test", AdminSocket: socket,
-			newGitHub: func(GitHubConfig, string) (gitHubAPI, string, error) { return c.gh, "", nil },
-			fetch: func(context.Context, string) (ocispec.Descriptor, *image.Manifest, error) {
-				return ocispec.Descriptor{Digest: digest.Digest(sha('a'))}, &image.Manifest{ContractVersion: 1, Rootfs: image.Layer{Uncompressed: 1 << 30}}, nil
-			},
-			listening: func(addr string) { listening <- addr },
-		})
+		c.done <- Run(ctx, cfg, opts)
 	}()
 	select {
 	case c.agentAt = <-listening:
@@ -307,7 +321,8 @@ func TestScaleSetsWithRunnersKeepTheirIdentity(t *testing.T) {
 	a := ScaleSetConfig{Name: "a", URL: "https://github.com/one", GitHub: "main", Labels: []string{"x"}, RunnerShape: shape}
 	b := ScaleSetConfig{Name: "b", URL: "https://github.com/one", GitHub: "main", RunnerShape: shape}
 	c := ScaleSetConfig{Name: "c", URL: "https://github.com/one", GitHub: "main", RunnerShape: shape}
-	require.NoError(t, syncScaleSets(ctx, st, []ScaleSetConfig{a, b, c}))
+	githubs := []GitHubConfig{{Name: "main"}}
+	require.NoError(t, syncScaleSets(ctx, st, []ScaleSetConfig{a, b, c}, githubs))
 	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
 		for _, ss := range []string{"a", "b"} {
 			if err := q.InsertRunner(ctx, db.InsertRunnerParams{Name: "r-" + ss, ScaleSet: ss, VCPUs: 2, MemoryMiB: 4096, DiskGiB: 20, CreatedAt: 1}); err != nil {
@@ -332,14 +347,14 @@ func TestScaleSetsWithRunnersKeepTheirIdentity(t *testing.T) {
 	} {
 		changed := a
 		change(&changed)
-		err := syncScaleSets(ctx, st, []ScaleSetConfig{changed, b, c})
+		err := syncScaleSets(ctx, st, []ScaleSetConfig{changed, b, c}, githubs)
 		require.ErrorContains(t, err, "scale set a: "+name+" can't change while it has runners (1)")
 		require.Equal(t, a.URL, config("a").URL)
 		require.Equal(t, a.GitHub, config("a").GitHub)
 	}
 
-	err := syncScaleSets(ctx, st, []ScaleSetConfig{a})
-	require.ErrorContains(t, err, "scale set b can't be removed while it has runners (1)")
+	err := syncScaleSets(ctx, st, []ScaleSetConfig{a}, nil)
+	require.ErrorContains(t, err, "add github entry main back")
 	for _, name := range []string{"b", "c"} {
 		row, err := st.Read.GetScaleSet(ctx, name)
 		require.NoError(t, err)
@@ -349,7 +364,7 @@ func TestScaleSetsWithRunnersKeepTheirIdentity(t *testing.T) {
 	// Anything else may change, and one without runners may go.
 	changed := a
 	changed.Labels, changed.MaxRunners, changed.RunnerGroup = []string{"y"}, 5, scaleset.DefaultRunnerGroup
-	require.NoError(t, syncScaleSets(ctx, st, []ScaleSetConfig{changed, b}))
+	require.NoError(t, syncScaleSets(ctx, st, []ScaleSetConfig{changed, b}, githubs))
 	require.Equal(t, 5, config("a").MaxRunners)
 	rn, err := st.Read.GetRunner(ctx, "r-a")
 	require.NoError(t, err)
@@ -357,6 +372,15 @@ func TestScaleSetsWithRunnersKeepTheirIdentity(t *testing.T) {
 	row, err := st.Read.GetScaleSet(ctx, "c")
 	require.NoError(t, err)
 	require.NotNil(t, row.RemovedAt)
+
+	// A removed scale set with runners drains with its stored identity.
+	require.NoError(t, syncScaleSets(ctx, st, []ScaleSetConfig{changed}, githubs))
+	row, err = st.Read.GetScaleSet(ctx, "b")
+	require.NoError(t, err)
+	require.NotNil(t, row.RemovedAt)
+	require.Equal(t, b.URL, config("b").URL)
+	// Already removed rows still need their credentials while draining.
+	require.ErrorContains(t, syncScaleSets(ctx, st, []ScaleSetConfig{changed}, nil), "add github entry main back")
 }
 
 func TestPendingRunnersTakeANewShape(t *testing.T) {
@@ -364,7 +388,7 @@ func TestPendingRunnersTakeANewShape(t *testing.T) {
 	st := openStore(t)
 	ss := ScaleSetConfig{Name: "a", URL: "https://github.com/one", GitHub: "main",
 		RunnerShape: RunnerShape{Image: "img", VCPUs: 2, MemoryMiB: 4096, DiskGiB: 20}}
-	require.NoError(t, syncScaleSets(ctx, st, []ScaleSetConfig{ss}))
+	require.NoError(t, syncScaleSets(ctx, st, []ScaleSetConfig{ss}, nil))
 	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
 		return q.InsertRunner(ctx, db.InsertRunnerParams{Name: "r", ScaleSet: "a", Image: "img", VCPUs: 2, MemoryMiB: 4096, DiskGiB: 20, CreatedAt: 1})
 	}))
@@ -376,13 +400,153 @@ func TestPendingRunnersTakeANewShape(t *testing.T) {
 
 	// The same shape, and other changes, leave it be.
 	ss.MaxRunners = 3
-	require.NoError(t, syncScaleSets(ctx, st, []ScaleSetConfig{ss}))
+	require.NoError(t, syncScaleSets(ctx, st, []ScaleSetConfig{ss}, nil))
 	p, _ := phase()
 	require.Equal(t, "pending", p)
 
 	ss.DiskGiB = 30
-	require.NoError(t, syncScaleSets(ctx, st, []ScaleSetConfig{ss}))
+	require.NoError(t, syncScaleSets(ctx, st, []ScaleSetConfig{ss}, nil))
 	p, reason := phase()
 	require.Equal(t, "terminated", p)
 	require.Equal(t, endReconfigured, reason)
+}
+
+func TestTheControllerDrainsARemovedScaleSetAtStart(t *testing.T) {
+	ctx := context.Background()
+	ready := make(chan bool, 1)
+	c := startControllerWith(t, func(cfg *Config) {
+		st, err := store.Open(ctx, cfg.StateDir, store.Options{})
+		require.NoError(t, err)
+		defer st.Close()
+		removed := cfg.ScaleSets[0]
+		removed.Name = "removed"
+		empty := removed
+		empty.Name = "empty"
+		require.NoError(t, syncScaleSets(ctx, st, []ScaleSetConfig{removed, empty}, cfg.GitHub))
+		require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
+			if err := q.SetScaleSetStatus(ctx, db.SetScaleSetStatusParams{Name: "empty", Status: `{"listening":true,"desired":1,"phases":{"idle":1}}`}); err != nil {
+				return err
+			}
+			return q.InsertRunner(ctx, db.InsertRunnerParams{Name: "fc-pending", ScaleSet: removed.Name, VCPUs: 2, MemoryMiB: 4096, DiskGiB: 20, CreatedAt: 1})
+		}))
+	}, func(opts *Options) {
+		opts.beforeAdminServe = func(s *workerSupervisor) {
+			ready <- s.get("removed") != nil && s.get("linux") != nil
+		}
+	})
+	require.True(t, <-ready, "initial workers must be published before the admin API serves removals")
+	require.Eventually(t, func() bool {
+		runners, err := c.admin.Runners(ctx, "removed", "")
+		require.NoError(t, err)
+		return len(runners) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+	sets, err := c.admin.ScaleSets(ctx)
+	require.NoError(t, err)
+	for _, ss := range sets {
+		if ss.Name == "empty" {
+			require.True(t, ss.Removed)
+			require.False(t, ss.Listening)
+			require.Zero(t, ss.Desired)
+			require.Empty(t, ss.Phases, "an empty removed set has no worker to refresh old counts")
+		}
+		if ss.Name == "removed" {
+			require.True(t, ss.Removed)
+			require.False(t, ss.Listening)
+		}
+	}
+	c.gh.mu.Lock()
+	_, created := c.gh.scaleSets["removed"]
+	c.gh.mu.Unlock()
+	require.False(t, created, "a draining worker must never find or create its scale set on GitHub")
+	require.NoError(t, c.admin.DeleteScaleSet(ctx, "removed"))
+}
+
+func TestRetainedScaleSetsBindCredentialsToTheirHost(t *testing.T) {
+	for _, runners := range []bool{false, true} {
+		t.Run(fmt.Sprintf("runners=%t", runners), func(t *testing.T) {
+			ctx := context.Background()
+			st := openStore(t)
+			old := ScaleSetConfig{Name: "old", URL: "https://ghes-a.example/acme", GitHub: "shared"}
+			entries := []GitHubConfig{{Name: "shared"}}
+			require.NoError(t, syncScaleSets(ctx, st, []ScaleSetConfig{old}, entries))
+			if runners {
+				require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
+					return q.InsertRunner(ctx, db.InsertRunnerParams{Name: "fc-pending", ScaleSet: "old", VCPUs: 2, MemoryMiB: 4096, DiskGiB: 20, CreatedAt: 1})
+				}))
+			}
+			cur := ScaleSetConfig{Name: "new", URL: "https://ghes-b.example/acme", GitHub: "shared"}
+			require.ErrorContains(t, syncScaleSets(ctx, st, []ScaleSetConfig{cur}, entries), "use separate entries")
+			row, err := st.Read.GetScaleSet(ctx, "old")
+			require.NoError(t, err)
+			require.Nil(t, row.RemovedAt, "a rejected configuration must be atomic")
+			cur.GitHub = "separate"
+			require.NoError(t, syncScaleSets(ctx, st, []ScaleSetConfig{cur}, append(entries, GitHubConfig{Name: "separate"})))
+		})
+	}
+}
+
+func TestRemovedClientFailureLeavesForgetAvailable(t *testing.T) {
+	ctx := context.Background()
+	c := startControllerWith(t, func(cfg *Config) {
+		token := filepath.Join(t.TempDir(), "empty-token")
+		require.NoError(t, os.WriteFile(token, nil, 0o600))
+		cfg.GitHub = append(cfg.GitHub, GitHubConfig{Name: "broken", TokenFile: token})
+		st, err := store.Open(ctx, cfg.StateDir, store.Options{})
+		require.NoError(t, err)
+		defer st.Close()
+		removed := cfg.ScaleSets[0]
+		removed.Name, removed.GitHub = "removed", "broken"
+		require.NoError(t, syncScaleSets(ctx, st, []ScaleSetConfig{removed}, cfg.GitHub))
+		require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
+			return q.InsertRunner(ctx, db.InsertRunnerParams{Name: "fc-pending", ScaleSet: "removed", VCPUs: 2, MemoryMiB: 4096, DiskGiB: 20, CreatedAt: 1})
+		}))
+	}, func(opts *Options) {
+		fake := opts.newGitHub
+		opts.newGitHub = func(g GitHubConfig, url string) (gitHubAPI, string, error) {
+			if g.Name == "broken" {
+				return newGitHubClient(g, url, "test", slog.New(slog.DiscardHandler))
+			}
+			return fake(g, url)
+		}
+	})
+	sets, err := c.admin.ScaleSets(ctx)
+	require.NoError(t, err)
+	found := false
+	for _, ss := range sets {
+		if ss.Name == "removed" {
+			found = true
+			require.Contains(t, ss.LastError, "tokenFile is empty")
+			require.False(t, ss.Listening)
+			require.EqualValues(t, 1, ss.Phases["pending"])
+		}
+	}
+	require.True(t, found)
+	events, err := c.admin.Events(ctx, 10, "")
+	require.NoError(t, err)
+	found = false
+	for _, ev := range events {
+		if ev.Kind == "scale-set-cleanup-blocked" && ev.Object == "scaleset/removed" {
+			found = true
+			require.Contains(t, ev.Message, "tokenFile is empty")
+		}
+	}
+	require.True(t, found, "the cleanup failure must be recorded, independently of concurrent image-rollout events")
+	require.NoError(t, c.admin.ForgetScaleSet(ctx, "removed"))
+	require.Eventually(t, func() bool {
+		sets, err := c.admin.ScaleSets(ctx)
+		require.NoError(t, err)
+		return len(sets) == 1 && sets[0].Name == "linux" && sets[0].Listening
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestConfiguredClientFailureStillRefusesStart(t *testing.T) {
+	cfg := &Config{
+		StateDir: t.TempDir(), Agents: AgentsConfig{URL: "https://127.0.0.1:8443"},
+		ScaleSets: []ScaleSetConfig{{Name: "linux", URL: "https://github.com/acme", GitHub: "fake"}},
+		GitHub:    []GitHubConfig{{Name: "fake"}},
+	}
+	err := Run(context.Background(), cfg, Options{newGitHub: func(GitHubConfig, string) (gitHubAPI, string, error) {
+		return nil, "", errors.New("credentials unavailable")
+	}})
+	require.ErrorContains(t, err, "scale set linux: credentials unavailable")
 }
