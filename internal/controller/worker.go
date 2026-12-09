@@ -84,6 +84,9 @@ type worker struct {
 	now    func() time.Time
 	// wakeScheduler, if set, is called when runners are added.
 	wakeScheduler func()
+	// breakers, if set, count boot timeouts, and take back exits that
+	// turned out to be short jobs.
+	breakers *breakers
 	// serverLost, if set, reports whether a server is lost, and
 	// lockServer takes its apply lock, so taking a lost server's microVMs
 	// as gone can't follow a report that shows them running.
@@ -112,9 +115,11 @@ type worker struct {
 	// failRecord, if set, fails recording job messages: for tests.
 	afterSnapshot func()
 	failRecord    func() error
-	// afterScaleCheck, if set, runs once scaling has seen a live session:
-	// for tests.
+	// afterScaleCheck, if set, runs once scaling has seen a live session,
+	// and afterStopUnbusy once a runner GitHub removed is ended, before
+	// its end is counted: for tests.
 	afterScaleCheck func()
+	afterStopUnbusy func()
 
 	// sessionMu is held for reading while a runner is published, and for
 	// writing while the session ends, so a runner is only published while
@@ -158,6 +163,7 @@ type workerDeps struct {
 	wakeScheduler func()
 	serverLost    func(id string) bool
 	lockServer    func(id string) (unlock func())
+	breakers      *breakers
 	version       string
 	owner         string
 }
@@ -169,7 +175,7 @@ func newWorker(cfg ScaleSetConfig, gh gitHubAPI, caCerts string, d workerDeps) *
 	return &worker{
 		name: cfg.Name, cfg: cfg, gh: gh, caCerts: caCerts, version: d.version, owner: d.owner,
 		store: d.store, jit: d.jit, notify: d.notify, logger: d.logger.With("scaleSet", cfg.Name), now: d.now,
-		wakeScheduler: d.wakeScheduler, serverLost: d.serverLost, lockServer: d.lockServer, wakeCh: make(chan struct{}, 1), lostChecked: map[string]time.Time{},
+		wakeScheduler: d.wakeScheduler, serverLost: d.serverLost, lockServer: d.lockServer, breakers: d.breakers, wakeCh: make(chan struct{}, 1), lostChecked: map[string]time.Time{},
 		callTimeout: gitHubCallTimeout, passBudget: gitHubPassBudget,
 	}
 }
@@ -233,14 +239,68 @@ func (w *worker) endAbandoned(ctx context.Context, runners []db.Runner) error {
 	if len(abandoned) == 0 {
 		return nil
 	}
-	return w.tx(ctx, func(q *db.Queries, rev int64, now int64) error {
+	if err := w.tx(ctx, func(q *db.Queries, rev int64, now int64) error {
 		for _, name := range abandoned {
 			if _, err := q.StopRegisteringRunner(ctx, db.StopRegisteringRunnerParams{EndReason: endInterrupted, Now: now, Revision: rev, Name: name}); err != nil {
 				return err
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	for _, rn := range runners {
+		if slices.Contains(abandoned, rn.Name) {
+			w.registeringEnded(1, rn, endInterrupted)
+		}
+	}
+	return nil
+}
+
+// dropUnregistered ends the runners placed but not yet registered while
+// the scale set has no listener: only a live listener registers them, and
+// meanwhile they'd hold their room, and a breaker's trial, for nothing.
+// Nothing of them exists on GitHub or on their server. Once the listener
+// is back, scaling adds runners as needed.
+func (w *worker) dropUnregistered(ctx context.Context, runners []db.Runner) error {
+	if w.listening() {
+		return nil
+	}
+	var drop []db.Runner
+	for _, rn := range runners {
+		if rn.Phase == "registering" && rn.Registration == "none" {
+			drop = append(drop, rn)
+		}
+	}
+	if len(drop) == 0 {
+		return nil
+	}
+	if err := w.tx(ctx, func(q *db.Queries, rev, now int64) error {
+		for _, rn := range drop {
+			if _, err := q.StopRegisteringRunner(ctx, db.StopRegisteringRunnerParams{EndReason: endInterrupted, Now: now, Revision: rev, Name: rn.Name}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, rn := range drop {
+		w.registeringEnded(1, rn, endInterrupted)
+	}
+	if w.wakeScheduler != nil {
+		w.wakeScheduler()
+	}
+	return nil
+}
+
+// registeringEnded tells the breakers a registering runner ended, so a
+// trial it held is freed at once, not once its registration is cleaned
+// up, which can take ten minutes. These ends count against nothing.
+func (w *worker) registeringEnded(n int64, rn db.Runner, reason string) {
+	if n > 0 && w.breakers != nil {
+		w.breakers.ended(rn, reason)
+	}
 }
 
 // tx runs fn in a transaction that takes the next revision.
@@ -438,7 +498,9 @@ func (w *worker) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 	w.scaleMu.Lock()
 	defer w.scaleMu.Unlock()
 	var servers []*string
+	var settled, started []db.Runner
 	err := w.tx(ctx, func(q *db.Queries, rev, now int64) error {
+		settled, started = settled[:0], started[:0]
 		if w.failRecord != nil {
 			if err := w.failRecord(); err != nil {
 				return err
@@ -459,8 +521,16 @@ func (w *worker) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 			}
 		}
 		settle := func(name string) error {
-			_, err := q.SettleExit(ctx, db.SettleExitParams{Name: name, Since: now - settleWindow.Milliseconds()})
-			return err
+			n, err := q.SettleExit(ctx, db.SettleExitParams{Name: name, Since: now - settleWindow.Milliseconds()})
+			if err != nil || n == 0 {
+				return err
+			}
+			rn, err := q.GetRunner(ctx, name)
+			if err != nil {
+				return err
+			}
+			settled = append(settled, rn)
+			return nil
 		}
 		for _, j := range msg.JobStartedMessages {
 			if err := record(j.JobMessageBase, j.RunnerName, ""); err != nil {
@@ -472,7 +542,11 @@ func (w *worker) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 			}
 			if n > 0 {
 				w.jit.drop(j.RunnerName)
-				servers = append(servers, w.serverOf(ctx, q, j.RunnerName))
+				if rn, err := q.GetRunner(ctx, j.RunnerName); err == nil {
+					servers = append(servers, rn.ServerID)
+					// It took a job, so it was listening.
+					started = append(started, rn)
+				}
 			}
 			if err := settle(j.RunnerName); err != nil {
 				return err
@@ -488,7 +562,12 @@ func (w *worker) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 			}
 			if n > 0 {
 				w.jit.drop(j.RunnerName)
-				servers = append(servers, w.serverOf(ctx, q, j.RunnerName))
+				if rn, err := q.GetRunner(ctx, j.RunnerName); err == nil {
+					servers = append(servers, rn.ServerID)
+					// It ran a job, so it was listening, even if no
+					// JobStarted moved it on first.
+					started = append(started, rn)
+				}
 			}
 			if err := settle(j.RunnerName); err != nil {
 				return err
@@ -498,6 +577,14 @@ func (w *worker) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to record job messages: %w", err)
+	}
+	if w.breakers != nil {
+		for _, rn := range started {
+			w.breakers.listening(rn)
+		}
+		for _, rn := range settled {
+			w.breakers.takeBack(rn)
+		}
 	}
 	for _, j := range msg.JobStartedMessages {
 		w.logger.Info("a job started", "runner", j.RunnerName, "repository", j.OwnerName+"/"+j.RepositoryName, "workflowRunID", j.WorkflowRunID, "job", j.JobDisplayName)
@@ -620,6 +707,9 @@ func (w *worker) decide(ctx context.Context) ([]db.Runner, []removal, error) {
 		w.afterSnapshot()
 	}
 	if err := w.endAbandoned(ctx, runners); err != nil {
+		return nil, nil, err
+	}
+	if err := w.dropUnregistered(ctx, runners); err != nil {
 		return nil, nil, err
 	}
 	now := w.now()
@@ -760,6 +850,7 @@ func (w *worker) giveUpLost(ctx context.Context, runners []db.Runner, removals *
 		}
 		for _, rn := range registering {
 			w.jit.drop(rn.Name)
+			w.registeringEnded(1, rn, endLost)
 		}
 	}
 	for _, rn := range stopping {
@@ -1037,12 +1128,19 @@ func (w *worker) registerOne(ctx, gh context.Context, rn db.Runner, scaleSetID i
 	}
 	if err != nil {
 		w.logger.Warn("failed to register a runner", "runner", rn.Name, "error", err)
-		return w.tx(ctx, func(q *db.Queries, rev, now int64) error {
-			_, err := q.StopRegisteringRunner(ctx, db.StopRegisteringRunnerParams{
-				EndReason: endRegistrationFailed, Error: agentapi.Sanitize(err.Error(), agentapi.MaxErrorBytes), Now: now, Revision: rev, Name: rn.Name,
+		msg := agentapi.Sanitize(err.Error(), agentapi.MaxErrorBytes)
+		var n int64
+		if err := w.tx(ctx, func(q *db.Queries, rev, now int64) error {
+			var err error
+			n, err = q.StopRegisteringRunner(ctx, db.StopRegisteringRunnerParams{
+				EndReason: endRegistrationFailed, Error: msg, Now: now, Revision: rev, Name: rn.Name,
 			})
 			return err
-		})
+		}); err != nil {
+			return err
+		}
+		w.registeringEnded(n, rn, endRegistrationFailed)
+		return nil
 	}
 
 	w.jit.put(rn.Name, jit.EncodedJITConfig, w.caCerts)
@@ -1119,12 +1217,8 @@ func (w *worker) remove(ctx, gh context.Context, removals []removal) error {
 			errs = append(errs, fmt.Errorf("failed to remove runner %s: %w", r.runner.Name, err))
 			continue
 		}
-		var n int64
-		if err := w.tx(ctx, func(q *db.Queries, rev, now int64) error {
-			var err error
-			n, err = q.StopUnbusyRunner(ctx, db.StopUnbusyRunnerParams{EndReason: r.reason, Now: now, Revision: rev, Name: r.runner.Name})
-			return err
-		}); err != nil {
+		n, err := w.stopUnbusy(ctx, r)
+		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -1135,6 +1229,31 @@ func (w *worker) remove(ctx, gh context.Context, removals []removal) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// stopUnbusy ends a runner GitHub removed, and counts its end for the
+// breakers, under its server's apply lock: a report applied in between
+// could terminate it and drop what the breakers know of it, such as its
+// microVM having run.
+func (w *worker) stopUnbusy(ctx context.Context, r removal) (int64, error) {
+	if w.lockServer != nil && r.runner.ServerID != nil {
+		defer w.lockServer(*r.runner.ServerID)()
+	}
+	var n int64
+	if err := w.tx(ctx, func(q *db.Queries, rev, now int64) error {
+		var err error
+		n, err = q.StopUnbusyRunner(ctx, db.StopUnbusyRunnerParams{EndReason: r.reason, Now: now, Revision: rev, Name: r.runner.Name})
+		return err
+	}); err != nil {
+		return 0, err
+	}
+	if w.afterStopUnbusy != nil {
+		w.afterStopUnbusy()
+	}
+	if n > 0 && w.breakers != nil {
+		w.breakers.ended(r.runner, r.reason)
+	}
+	return n, nil
 }
 
 // lookUpDue looks up the unknown registrations that are due.
@@ -1235,8 +1354,13 @@ func (w *worker) lookUp(ctx, gh context.Context, rn db.Runner) error {
 	})
 }
 
-// terminate ends a runner with nothing left of it, if that's so.
+// terminate ends a runner with nothing left of it, if that's so. It runs
+// under the runner's server's apply lock, so it can't forget a runner the
+// breakers are yet to hear has failed: reports count failures under it.
 func (w *worker) terminate(ctx context.Context, rn db.Runner) error {
+	if w.lockServer != nil && rn.ServerID != nil {
+		defer w.lockServer(*rn.ServerID)()
+	}
 	var n int64
 	if err := w.tx(ctx, func(q *db.Queries, rev, now int64) error {
 		var err error
@@ -1246,6 +1370,9 @@ func (w *worker) terminate(ctx context.Context, rn db.Runner) error {
 		return err
 	}
 	if n > 0 {
+		if w.breakers != nil {
+			w.breakers.forget(rn.Name)
+		}
 		w.changed(rn.ServerID)
 	}
 	return nil

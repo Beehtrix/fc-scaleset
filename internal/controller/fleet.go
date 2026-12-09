@@ -44,9 +44,14 @@ type fleet struct {
 	// counts as gone if the agent applied a full list from this instance.
 	instance string
 
-	// beforeApply, if set, runs before a report's changes are written: for
+	// breakers, if set, count runners' failures and successes.
+	breakers *breakers
+
+	// beforeApply, if set, runs before a report's changes are written, and
+	// afterCommit once they're committed, before the breakers hear: for
 	// tests.
 	beforeApply func()
+	afterCommit func()
 	// failDiagnostics, if set, makes storing diagnostics fail, and
 	// diagnosticTxs counts the transactions that store them: for tests.
 	failDiagnostics func() bool
@@ -154,6 +159,12 @@ func (f *fleet) report(ctx context.Context, server db.Server, st agentapi.Status
 		reported[m.Name] = true
 		rn, ok := placed[m.Name]
 		ended := agentapi.Over(m.State)
+		// Listening shows the server and the image work, whatever phase
+		// job messages moved the runner to meanwhile: before its exit, if
+		// it's over, counts.
+		if ok && m.Listening && rn.VMGoneAt == nil && f.breakers != nil {
+			f.breakers.listening(rn)
+		}
 		if ended {
 			over[m.Name] = !ok
 			// An agent sends diagnostics once, maybe in a later report than
@@ -180,6 +191,9 @@ func (f *fleet) report(ctx context.Context, server db.Server, st agentapi.Status
 			// Taken as gone when its server was lost: its agent stops it.
 			strays++
 		case !ended:
+			if rn.Phase == agentapi.PhaseStarting && m.State == agentapi.VMRunning && f.breakers != nil {
+				f.breakers.vmRunning(rn.Name)
+			}
 			if rn.Phase == agentapi.PhaseStarting && m.State == agentapi.VMRunning && m.Listening {
 				changes = append(changes, change{runner: rn, idle: true})
 			}
@@ -286,8 +300,12 @@ func (f *fleet) apply(ctx context.Context, changes []change) (map[string]bool, e
 	if f.beforeApply != nil {
 		f.beforeApply()
 	}
+	type end struct {
+		runner db.Runner
+		reason string
+	}
 	var terminated map[string]bool
-	var ended []db.StopRunnerParams
+	var ended []end
 	err := f.store.Tx(ctx, func(q *db.Queries) error {
 		terminated = map[string]bool{}
 		ended = ended[:0]
@@ -316,13 +334,12 @@ func (f *fleet) apply(ctx context.Context, changes []change) (map[string]bool, e
 				reason = f.endReason(cur, c.state, c.exit)
 			}
 			if reason != "" {
-				p := db.StopRunnerParams{EndReason: reason, Error: c.err, Now: now, Revision: rev, Name: name}
-				n, err := q.StopRunner(ctx, p)
+				n, err := q.StopRunner(ctx, db.StopRunnerParams{EndReason: reason, Error: c.err, Now: now, Revision: rev, Name: name})
 				if err != nil {
 					return err
 				}
 				if n > 0 {
-					ended = append(ended, p)
+					ended = append(ended, end{cur, reason})
 				}
 			}
 			if _, err := q.MarkVMGone(ctx, db.MarkVMGoneParams{Now: now, Name: name}); err != nil {
@@ -341,8 +358,22 @@ func (f *fleet) apply(ctx context.Context, changes []change) (map[string]bool, e
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range ended {
-		f.logger.Info("a runner ended", "runner", p.Name, "reason", p.EndReason)
+	if f.afterCommit != nil {
+		f.afterCommit()
+	}
+	for _, e := range ended {
+		f.logger.Info("a runner ended", "runner", e.runner.Name, "reason", e.reason)
+		if f.breakers != nil {
+			f.breakers.ended(e.runner, e.reason)
+		}
+	}
+
+	if f.breakers != nil {
+		for name, done := range terminated {
+			if done {
+				f.breakers.forget(name)
+			}
+		}
 	}
 	// JIT configs go as soon as their runner leaves starting.
 	for _, c := range changes {
