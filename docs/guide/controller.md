@@ -100,7 +100,9 @@ off them that doesn't ask for `pool` in its `serverLabels`.
 sudo fc-scaleset ctl servers
 ```
 
-lists the servers that joined, when each last reported, and their labels.
+lists the servers that joined, when each last reported, their labels, and
+their state: `ready`, `not ready` (no report in the last 40 seconds) or
+`lost`, and whether they're cordoned or draining.
 
 ## What happens to a job
 
@@ -120,3 +122,25 @@ so a runner that took a job meanwhile finishes it. Images are resolved and
 checked before they're used: a tag pushed with something that isn't a runner
 image, or whose root file system doesn't fit the scale set's disk, isn't
 rolled out, and the scale set keeps the image it has.
+
+## When a server goes away
+
+A server reports every 10 seconds. Without a report for 40 seconds it's not
+ready: nothing new is placed on it, and nothing else changes, so a blip
+costs no jobs. After `serverLostAfter` more (5 minutes by default) it's
+lost, and the controller logs `a server is lost` and records an event:
+
+- runners still being registered there are dropped;
+- starting and idle runners are removed from GitHub first, then end as
+  `lost` and are replaced on other servers. One that took a job meanwhile
+  stays, because GitHub refuses to remove it, and finishes the job;
+- busy runners are left to their jobs. If the server is really gone, GitHub
+  fails the job once the runner stops answering. The controller also asks
+  GitHub every 15 minutes whether each one still exists, and ends it once it
+  doesn't.
+
+A controller restart gives every server a full 40 seconds to report, so a
+restart doesn't make servers look lost. When a lost server comes back, its
+agent stops the microVMs the controller gave up on, and nothing new is
+placed on the server until it has. If its agent restarted instead, the
+runners it had end as `agent-restarted`.

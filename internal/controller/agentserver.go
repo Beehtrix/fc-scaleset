@@ -74,6 +74,11 @@ type agentServer struct {
 	// timeout is each request's handling time, besides a long poll's wait.
 	timeout time.Duration
 
+	// started is when this controller started: every server's lease runs
+	// from then at the earliest, so a restart doesn't make servers look
+	// lost.
+	started time.Time
+
 	mu      sync.Mutex
 	servers map[string]*serverState
 }
@@ -98,6 +103,9 @@ type serverState struct {
 	// usage.
 	renewed, touched, wrote time.Time
 	lastFacts               string
+	// joined is when the server joined, if it did since the controller
+	// started.
+	joined time.Time
 	// poll is closed to end the server's waiting long poll when a new one
 	// arrives.
 	poll chan struct{}
@@ -118,6 +126,9 @@ type latestReport struct {
 	images []agentapi.ImageStatus
 	at     time.Time
 	held   bool
+	// strays is how many microVMs the server runs that the controller
+	// gave up on, which its agent is stopping.
+	strays int
 	gen    uint64
 }
 
@@ -126,7 +137,7 @@ func newAgentServer(st *store.Store, logger *slog.Logger) *agentServer {
 	rand.Read(id)
 	s := &agentServer{
 		store: st, notify: newNotifier(), jit: newJITCache(), logger: logger,
-		instance: hex.EncodeToString(id), now: time.Now, timeout: requestTimeout,
+		instance: hex.EncodeToString(id), now: time.Now, timeout: requestTimeout, started: time.Now(),
 		firecracker: func() string { return "" },
 		images:      func(context.Context, db.Server) ([]agentapi.ImageSpec, error) { return []agentapi.ImageSpec{}, nil },
 		servers:     map[string]*serverState{},
@@ -279,6 +290,12 @@ func (s *agentServer) join(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		s.unavailable(w, "join", err)
 	default:
+		// Its lease runs from its join at the earliest, like everyone's
+		// from the controller's start.
+		st := s.state(out.ServerID)
+		s.mu.Lock()
+		st.joined = s.now()
+		s.mu.Unlock()
 		s.logger.Info("a server joined", "server", req.Name, "serverID", out.ServerID)
 		writeJSON(w, out)
 	}
@@ -747,7 +764,7 @@ func (s *agentServer) status(w http.ResponseWriter, r *http.Request) {
 	// Published once applied: the report's figures and its hold together.
 	s.mu.Lock()
 	st.gen++
-	st.latest = &latestReport{host: host, images: images, at: now, held: result.refused, gen: st.gen}
+	st.latest = &latestReport{host: host, images: images, at: now, held: result.refused, strays: result.strays, gen: st.gen}
 	s.mu.Unlock()
 	if s.fleet.wake != nil {
 		for _, name := range result.woken {
@@ -770,6 +787,49 @@ func (s *agentServer) leaseRenewed(serverID string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return st.renewed, true
+}
+
+// lost reports whether a server has been without a lease for after: its
+// lease ran out (it renews with every report from its current run, and
+// runs from this controller's start or the server's join at the latest)
+// at least after ago.
+func (s *agentServer) lost(serverID string, after time.Duration) bool {
+	s.mu.Lock()
+	since := s.started
+	if st, ok := s.servers[serverID]; ok {
+		for _, t := range []time.Time{st.joined, st.renewed} {
+			if t.After(since) {
+				since = t
+			}
+		}
+	}
+	s.mu.Unlock()
+	return s.now().Sub(since) >= leaseDuration+after
+}
+
+// Server health, from its lease.
+const (
+	healthReady    = "ready"
+	healthNotReady = "not ready"
+	healthLost     = "lost"
+)
+
+// health says whether a server's lease is current (ready), ran out
+// (not ready), or ran out at least lostAfter ago (lost).
+func (s *agentServer) health(serverID string, lostAfter time.Duration) string {
+	s.mu.Lock()
+	var renewed time.Time
+	if st, ok := s.servers[serverID]; ok {
+		renewed = st.renewed
+	}
+	s.mu.Unlock()
+	switch {
+	case s.lost(serverID, lostAfter):
+		return healthLost
+	case !renewed.IsZero() && s.now().Sub(renewed) < leaseDuration:
+		return healthReady
+	}
+	return healthNotReady
 }
 
 // latest returns the last report applied from a server's current run.
