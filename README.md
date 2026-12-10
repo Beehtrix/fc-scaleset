@@ -62,6 +62,8 @@ walks through every step, including creating the GitHub App.
 
 Everything is on the [documentation site](https://pipelineorbit.github.io/fc-scaleset/):
 
+- [When it fits](https://pipelineorbit.github.io/fc-scaleset/guide/fit):
+  what it can't run, what it needs, and the cost break-even.
 - [Installing](https://pipelineorbit.github.io/fc-scaleset/guide/install):
   a controller and a fleet, release archives, what goes where.
 - [Operating](https://pipelineorbit.github.io/fc-scaleset/guide/operating):

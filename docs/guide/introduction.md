@@ -38,6 +38,8 @@ the [roadmap](./roadmap) records the completed build and later work.
 
 ## Read on
 
+- [When it fits](./fit): what it can't run, what it needs, and where the
+  cost break-even is. Read this before you rent a server.
 - [Quickstart](./quickstart): one server running a job in a microVM.
 - [Concepts](./concepts): scale sets, runners, servers, the controller and
   agents, and how a job flows through them.
